@@ -947,3 +947,76 @@ async def test_downlink_audio_silence_gate_drops_idle_zero_frames_keeps_speech_a
                 await client.hangup()
                 await client.wait_for_control("session_ended")
 
+
+async def test_trailing_punctuation_input_token_never_triggers_barge_in_or_cancels_farewell() -> None:
+    """A lone trailing punctuation token ('.', '?') arriving right after Voice starts speaking
+    must neither emit playback_flush nor cancel an in-flight farewell hangup.
+    """
+    from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
+
+    def farewell_oneshot(params: dict[str, Any]) -> dict[str, Any]:
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
+        return {"text": json.dumps({"farewell": "all set for the evening" in prompt})}
+
+    async with FakeHermesServer(token="punct-tok", auto_trigger_delegation=False) as hermes_srv:
+        hermes_srv.oneshot_behavior = farewell_oneshot
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="punct-tok",
+            silence_timeout_s=15.0,
+        )
+        policy = VoiceResiliencePolicy(
+            config=cfg,
+            farewell_settle_s=0.1,
+            farewell_fallback_hangup_s=3.0,
+        )
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, resilience_policy=policy) as bridge:
+            async with SimulatedRoomClient(bridge.base_url, "kitchen") as client:
+                await client.wake()
+                await client.wait_for_state("listening")
+                peer = hermes_srv.last_peer
+                assert peer is not None
+
+                peer.send_wire_event(
+                    {
+                        "type": "input_transcript.added",
+                        "item": {"id": "u1", "text": "We are all set for the evening"},
+                        "start_ms": 0,
+                        "end_ms": 400,
+                    }
+                )
+                peer.send_wire_event(
+                    {
+                        "type": "output_transcript.added",
+                        "item": {"id": "a1", "text": "You're"},
+                        "start_ms": 420,
+                        "end_ms": 500,
+                    }
+                )
+                await client.wait_for_state("speaking")
+
+                # Trailing lone "." arrives right after Voice begins speaking.
+                peer.send_wire_event(
+                    {
+                        "type": "input_transcript.added",
+                        "item": {"id": "u2", "text": "."},
+                        "start_ms": 510,
+                        "end_ms": 520,
+                    }
+                )
+                peer.send_wire_event(
+                    {
+                        "type": "output_transcript.added",
+                        "item": {"id": "a2", "text": " welcome, goodbye!"},
+                        "start_ms": 530,
+                        "end_ms": 900,
+                    }
+                )
+                await asyncio.sleep(0.15)
+                assert [f for f in client.all_control_frames if f.get("type") == "playback_flush"] == []
+
+                await client.playback_done()
+                ended = await client.wait_for_control("session_ended", timeout_s=3.0)
+                assert ended["reason"] == "user_farewell"
+
+

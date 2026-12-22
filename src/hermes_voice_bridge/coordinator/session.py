@@ -1143,9 +1143,15 @@ class VoiceCoordinator:
             return
 
         if isinstance(event, InputTranscriptEvent):
-            if event.text.strip():
-                # Barge-in when user speaks while assistant is speaking or queued to speak.
-                if call.state == "speaking" or call.assistant_streaming_started:
+            stripped = event.text.strip()
+            if stripped:
+                has_speech_chars = any(ch.isalnum() for ch in stripped)
+                # Barge-in only on substantive speech tokens — trailing punctuation tokens
+                # (e.g. a lone "." emitted 50 ms after the Voice starts replying) must NEVER
+                # flush playback or cancel an in-flight farewell classification.
+                if has_speech_chars and (
+                    call.state == "speaking" or call.assistant_streaming_started
+                ):
                     await self._perform_barge_in(call, source="input_transcript")
 
                 call.accumulator.add_input_fragment(event)
@@ -1153,7 +1159,8 @@ class VoiceCoordinator:
                     call.sink,
                     {"type": "transcript", "speaker": "user", "text": event.text},
                 )
-                await self._policy.on_user_speech(_CallControlAdapter(self, call), event)
+                if has_speech_chars:
+                    await self._policy.on_user_speech(_CallControlAdapter(self, call), event)
             return
 
         if isinstance(event, OutputTranscriptEvent):
