@@ -434,7 +434,7 @@ async def test_unknown_approval_choice_fails_closed_never_approves() -> None:
         await server.send_ws_notification(ws, "message.complete", {"session_id": sid, "text": reply})
 
     def oneshot_returns_unrecognized_then_once(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         if "first try" in prompt:
             return {"text": json.dumps({"decision": "decline"})}
         if "second try" in prompt:
@@ -845,7 +845,7 @@ async def test_handoff_confirmation_carries_delegation_id_and_voice_send_catches
 
     # 2. Verify handoff confirmation carries delegation_item_id == settled.delegation_id.
     def route_handoff_only(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         if "bring the kitchen" in prompt:
             return {
                 "text": json.dumps(
@@ -910,3 +910,40 @@ async def test_handoff_confirmation_carries_delegation_id_and_voice_send_catches
                     ).lower()
                 ]
                 assert len(confirm_frames) >= 1
+
+
+async def test_downlink_audio_silence_gate_drops_idle_zero_frames_keeps_speech_and_hangover() -> None:
+    """Real WebRTC tracks emit continuous all-zero PCM16 frames while idle; gate them cleanly."""
+    from hermes_voice_bridge.voice.audio import generate_pcm16_tone
+
+    frame_bytes = 960  # 20 ms at 24 kHz mono s16le
+
+    async with FakeHermesServer(token="gate-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(hermes_base_url=hermes_srv.base_url, hermes_session_token="gate-tok")
+        async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
+            async with SimulatedRoomClient(bridge.base_url, "kitchen") as client:
+                await client.wake()
+                await client.wait_for_state("listening")
+                call = bridge.coordinator._active_call
+                assert call is not None and call.voice_conn is not None
+                out_q = call.voice_conn._output_audio_queue  # type: ignore[attr-defined]
+
+                # Push 25 pure-zero idle frames -> none should be forwarded to the room sink.
+                zero_frame = b"\x00" * frame_bytes
+                for _ in range(25):
+                    out_q.put_nowait(zero_frame)
+                await asyncio.sleep(0.15)
+                assert client.total_received_audio_bytes == 0
+
+                # Push 2 non-silent frames followed by 20 zero frames -> 2 speech + 10 hangover = 12 frames.
+                tone_frame = generate_pcm16_tone(duration_ms=20, frequency_hz=440.0, amplitude=0.25)
+                out_q.put_nowait(tone_frame)
+                out_q.put_nowait(tone_frame)
+                for _ in range(20):
+                    out_q.put_nowait(zero_frame)
+                await asyncio.sleep(0.2)
+                assert client.total_received_audio_bytes == 12 * frame_bytes
+
+                await client.hangup()
+                await client.wait_for_control("session_ended")
+

@@ -47,9 +47,9 @@ OAI_EVENTS_CHANNEL_LABEL = "oai-events"
 DEFAULT_DEVELOPER_PERSONA = (
     "You are the conversational Voice of Hermes, not a separate assistant and never ChatGPT. "
     "Speak naturally and concisely for the Hermes Agent. Handle brief greetings, acknowledgements, "
-    "and clarifications directly. Delegate all substantive questions, factual queries, memory "
-    "lookups, tool actions, and requests to continue another room's conversation or return to "
-    "a previous conversation to the Hermes Agent."
+    "goodbyes or sign-offs, and clarifications directly without delegating them. Delegate all "
+    "substantive questions, factual queries, memory lookups, tool actions, and requests to "
+    "continue another room's conversation or return to a previous conversation to the Hermes Agent."
 )
 
 WireEventCallback = Callable[[VoiceWireEvent], Awaitable[None] | None]

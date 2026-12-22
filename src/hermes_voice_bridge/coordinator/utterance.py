@@ -69,9 +69,27 @@ class _PendingDelegation:
     max_deadline: float
 
 
+_NO_LEADING_SPACE_CHARS = frozenset(",.!?;:)]}'’”")
+
+
+def _join_text_parts(parts: list[str]) -> str:
+    """Join word/token transcript fragments cleanly without spurious spaces before punctuation."""
+    out: list[str] = []
+    for raw in parts:
+        piece = raw.strip()
+        if not piece:
+            continue
+        if not out:
+            out.append(piece)
+        elif piece[0] in _NO_LEADING_SPACE_CHARS:
+            out.append(piece)
+        else:
+            out.append(" " + piece)
+    return "".join(out)
+
+
 def _join_fragments(fragments: list[TranscriptFragment]) -> str:
-    parts = [frag.text.strip() for frag in fragments if frag.text.strip()]
-    return " ".join(parts)
+    return _join_text_parts([frag.text for frag in fragments])
 
 
 class UtteranceAccumulator:
@@ -404,13 +422,13 @@ class UtteranceAccumulator:
             else:
                 if current_key is not None and current_parts:
                     label = "User" if current_key[1] == "user" else "Assistant"
-                    lines.append(f"{label}: {' '.join(current_parts)}")
+                    lines.append(f"{label}: {_join_text_parts(current_parts)}")
                 current_key = key
                 current_parts = [frag.text]
 
         if current_key is not None and current_parts:
             label = "User" if current_key[1] == "user" else "Assistant"
-            lines.append(f"{label}: {' '.join(current_parts)}")
+            lines.append(f"{label}: {_join_text_parts(current_parts)}")
 
         if header:
             if len(header) >= budget:

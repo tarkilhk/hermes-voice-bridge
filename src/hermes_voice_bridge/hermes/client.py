@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -51,6 +52,7 @@ class HermesClient:
 
         self._next_rpc_id = 0
         self._pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._subscriptions: dict[str, str] = {}
         self._ready_event = asyncio.Event()
         self._ready_payload: dict[str, Any] | None = None
         self._ws_closed_error: Exception | None = None
@@ -290,19 +292,29 @@ class HermesClient:
             raise
         return result
 
+    def _record_subscription(self, result: dict[str, Any]) -> None:
+        sub_id = result.get("subscription_id")
+        if not isinstance(sub_id, str) or not sub_id:
+            return
+        for key in ("session_id", "stored_session_id"):
+            sid = result.get(key)
+            if isinstance(sid, str) and sid:
+                self._subscriptions[sid] = sub_id
+
     async def session_create(
         self,
         *,
         profile: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        _ = metadata  # Hermes 1.0.8 session.create rejects unknown keys; room context travels in voice_context.
         params: dict[str, Any] = {}
         effective_profile = profile if profile is not None else self._config.hermes_profile
         if effective_profile is not None:
             params["profile"] = effective_profile
-        if metadata is not None:
-            params["metadata"] = metadata
-        return await self.request("session.create", params)
+        result = await self.request("session.create", params)
+        self._record_subscription(result)
+        return result
 
     async def session_resume(
         self,
@@ -310,14 +322,30 @@ class HermesClient:
         *,
         profile: str | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"stored_session_id": stored_session_id}
+        params: dict[str, Any] = {"session_id": stored_session_id}
         effective_profile = profile if profile is not None else self._config.hermes_profile
         if effective_profile is not None:
             params["profile"] = effective_profile
-        return await self.request("session.resume", params)
+        result = await self.request("session.resume", params)
+        self._record_subscription(result)
+        return result
 
-    async def session_detach(self, session_id: str) -> dict[str, Any]:
-        return await self.request("session.detach", {"session_id": session_id})
+    async def session_detach(
+        self,
+        session_id: str,
+        *,
+        subscription_id: str | None = None,
+        end_reason: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"session_id": session_id}
+        effective_sub = subscription_id or self._subscriptions.get(session_id)
+        if effective_sub is not None:
+            params["subscription_id"] = effective_sub
+        if end_reason is not None:
+            params["end_reason"] = end_reason
+        result = await self.request("session.detach", params)
+        self._subscriptions.pop(session_id, None)
+        return result
 
     async def prompt_submit(
         self,
@@ -328,17 +356,24 @@ class HermesClient:
         voice_context: str | None = None,
         interrupted: bool = False,
         metadata: dict[str, Any] | None = None,
+        submission_id: str | None = None,
     ) -> dict[str, Any]:
+        effective_voice_context = voice_context
+        if effective_voice_context is None and metadata:
+            parts = [f"{k}: {v}" for k, v in metadata.items() if v is not None]
+            if parts:
+                effective_voice_context = " | ".join(parts)
         params: dict[str, Any] = {
             "session_id": session_id,
+            "submission_id": submission_id or uuid.uuid4().hex,
             "text": text,
             "surface": surface,
             "interrupted": interrupted,
         }
-        if voice_context is not None:
-            params["voice_context"] = voice_context[: self._config.voice_context_max_chars]
-        if metadata is not None:
-            params["metadata"] = metadata
+        if effective_voice_context is not None:
+            params["voice_context"] = effective_voice_context[
+                : self._config.voice_context_max_chars
+            ]
         return await self.request("prompt.submit", params)
 
     async def session_interrupt(
@@ -383,8 +418,24 @@ class HermesClient:
         *,
         session_id: str | None = None,
         reason: str | None = None,
+        execution_generation: int | None = None,
+        choice: str | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"request_id": request_id, "approved": approved}
+        if execution_generation is not None and session_id is not None:
+            effective_choice = choice
+            if effective_choice is None:
+                if reason in ("once", "session", "always", "deny"):
+                    effective_choice = reason
+                else:
+                    effective_choice = "once" if approved else "deny"
+            params: dict[str, Any] = {
+                "session_id": session_id,
+                "execution_generation": execution_generation,
+                "prompt_id": request_id,
+                "choice": effective_choice,
+            }
+            return await self.request("approval.respond", params)
+        params = {"request_id": request_id, "approved": approved}
         if session_id is not None:
             params["session_id"] = session_id
         if reason is not None:
@@ -397,8 +448,17 @@ class HermesClient:
         response: str,
         *,
         session_id: str | None = None,
+        execution_generation: int | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"request_id": request_id, "response": response}
+        if execution_generation is not None and session_id is not None:
+            params: dict[str, Any] = {
+                "session_id": session_id,
+                "execution_generation": execution_generation,
+                "prompt_id": request_id,
+                "answer": response,
+            }
+            return await self.request("clarify.respond", params)
+        params = {"request_id": request_id, "response": response}
         if session_id is not None:
             params["session_id"] = session_id
         return await self.request("clarify.respond", params)
@@ -409,12 +469,20 @@ class HermesClient:
         *,
         system: str | None = None,
         response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"prompt": prompt}
-        if system is not None:
-            params["system"] = system
-        if response_format is not None:
-            params["response_format"] = response_format
+        _ = response_format  # Hermes 1.0.8 llm.oneshot uses strict _FIELDS allow-list.
+        params: dict[str, Any] = {
+            "instructions": system or "",
+            "input": prompt,
+        }
+        if self._config.hermes_profile is not None:
+            params["profile"] = self._config.hermes_profile
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+        if temperature is not None:
+            params["temperature"] = temperature
         return await self.request("llm.oneshot", params)
 
     def on_event(self, callback: EventCallback) -> Callable[[], None]:
@@ -546,13 +614,52 @@ class HermesClient:
         params = data.get("params")
         params_dict = params if isinstance(params, dict) else {}
 
+        # Unwrap Hermes 1.0.8 canonical event envelope:
+        # {"jsonrpc": "2.0", "method": "event", "params": {"type": "...", "session_id": "...", "payload": {...}}}
+        if method == "event" and isinstance(params_dict.get("type"), str):
+            event_type = params_dict["type"]
+            raw_payload = params_dict.get("payload")
+            unwrapped = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+            for meta_key in ("session_id", "execution_generation", "sequence", "prompt_id", "request_id"):
+                meta_val = params_dict.get(meta_key)
+                if meta_val not in (None, "") and meta_key not in unwrapped:
+                    unwrapped[meta_key] = meta_val
+            method = event_type
+            params_dict = unwrapped
+
         # 2. gateway.ready handshake notification.
         if method == "gateway.ready":
             self._ready_payload = params_dict
             self._ready_event.set()
             return
 
-        # 3. Server->client interactive request (approval / clarify).
+        # 3. Server->client interactive request (approval / clarify, either direct or *.request event).
+        if method in ("approval.request", "clarify.request"):
+            normalized_method = "approval" if method == "approval.request" else "clarify"
+            session_id = (
+                params_dict.get("session_id")
+                if isinstance(params_dict.get("session_id"), str) and params_dict.get("session_id")
+                else None
+            )
+            request_id = (
+                params_dict.get("prompt_id")
+                if isinstance(params_dict.get("prompt_id"), str)
+                else (
+                    params_dict.get("request_id")
+                    if isinstance(params_dict.get("request_id"), str)
+                    else None
+                )
+            )
+            req = HermesServerRequest(
+                method=normalized_method,
+                params=params_dict,
+                rpc_id=None,
+                request_id=request_id,
+                session_id=session_id,
+            )
+            self._dispatch_server_request(req)
+            return
+
         if method in SERVER_REQUEST_METHODS or has_id:
             session_id = (
                 params_dict.get("session_id")
@@ -560,9 +667,13 @@ class HermesClient:
                 else None
             )
             request_id = (
-                params_dict.get("request_id")
-                if isinstance(params_dict.get("request_id"), str)
-                else (str(data["id"]) if has_id else None)
+                params_dict.get("prompt_id")
+                if isinstance(params_dict.get("prompt_id"), str)
+                else (
+                    params_dict.get("request_id")
+                    if isinstance(params_dict.get("request_id"), str)
+                    else (str(data["id"]) if has_id else None)
+                )
             )
             req = HermesServerRequest(
                 method=method,

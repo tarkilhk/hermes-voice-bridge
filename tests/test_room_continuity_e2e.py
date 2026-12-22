@@ -108,7 +108,7 @@ class _MemoryAwareFakeHermesServer(FakeHermesServer):
             }
 
         if method == "session.resume":
-            stored_id = str(params.get("stored_session_id", ""))
+            stored_id = str(params.get("session_id") or params.get("stored_session_id") or "")
             state = self.sessions.get(stored_id)
             if state is None:
                 raise ValueError(f"Unknown stored_session_id: {stored_id}")
@@ -653,7 +653,7 @@ async def test_e2e_reconnect_within_inactivity_window_resumes_same_session_and_s
         first_sid = hermes_srv.submitted_prompts[0]["stored_session_id"]
         second_sid = hermes_srv.submitted_prompts[1]["stored_session_id"]
         assert first_sid == second_sid
-        assert resume_calls[0]["stored_session_id"] == first_sid
+        assert resume_calls[0]["session_id"] == first_sid
 
         # Verify GPT-Live POST /api/audio/voice-live/session history payloads.
         assert len(hermes_srv.session_requests) == 2
@@ -845,13 +845,13 @@ async def test_e2e_room_and_device_identity_delivered_to_both_gpt_live_and_herme
         assert "Room: living-room" in dev_text
         assert "Device: lr-speaker-north" in dev_text
 
-        # Every Hermes prompt.submit carries room and device identity in voice_context & metadata.
+        # Every Hermes prompt.submit carries room and device identity in voice_context (and omits forbidden 'metadata').
         assert len(hermes_srv.submitted_prompts) == 2
         for submitted in hermes_srv.submitted_prompts:
             assert "Room: living-room" in submitted["voice_context"]
             assert "Device: lr-speaker-north" in submitted["voice_context"]
-            assert submitted["metadata"]["room_id"] == "living-room"
-            assert submitted["metadata"]["device_id"] == "lr-speaker-north"
+            assert "metadata" not in submitted
+            assert isinstance(submitted.get("submission_id"), str) and submitted["submission_id"]
 
 
 async def test_e2e_independent_room_inactivity_windows_across_two_rooms() -> None:

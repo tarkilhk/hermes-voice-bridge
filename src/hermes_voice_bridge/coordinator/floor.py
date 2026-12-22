@@ -66,7 +66,7 @@ def format_hermes_status_note(method: str, params: Mapping[str, Any]) -> str | N
         return "finished tool step"
 
     if method == "status.update":
-        detail = _first_non_empty_str(params, ("message", "detail", "summary", "status"))
+        detail = _first_non_empty_str(params, ("text", "message", "detail", "summary", "status"))
         if not detail:
             return None
         if detail.lower() in ("idle", "ready", "done", "completed"):

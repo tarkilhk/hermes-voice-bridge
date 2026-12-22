@@ -93,7 +93,7 @@ class _TwoRoomFakeHermesServer(FakeHermesServer):
             }
 
         if method == "session.resume":
-            stored_id = str(params.get("stored_session_id", ""))
+            stored_id = str(params.get("session_id") or params.get("stored_session_id") or "")
             state = self.sessions.get(stored_id)
             if state is None:
                 raise ValueError(f"Unknown stored_session_id: {stored_id}")
@@ -377,7 +377,7 @@ async def test_has_routing_candidates_zero_on_single_room_true_with_other_or_bac
 
 async def test_classify_room_routing_intent_natural_language_and_safe_fallbacks() -> None:
     def routing_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         if "bring over our cooking chat" in prompt:
             return {
                 "text": json.dumps(
@@ -643,7 +643,7 @@ async def test_e2e_natural_language_handoff_moves_thread_updates_context_and_kit
     rooms = RoomCoordinator(inactivity_timeout_s=1800.0, clock=clock)
 
     def handoff_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         # Unconventional natural-language handoff phrasing (zero hardcoded command phrases).
         if "pick up our sourdough talk from the kitchen" in prompt:
             return {
@@ -782,7 +782,8 @@ async def test_e2e_natural_language_handoff_moves_thread_updates_context_and_kit
         assert p_ho_followup["stored_session_id"] == s_k
         assert p_ho_followup["text"] == "What temperature should the Dutch oven be?"
         assert "Active Room: office | Device: office-sim" in p_ho_followup["voice_context"]
-        assert p_ho_followup["metadata"] == {"room_id": "office", "device_id": "office-sim"}
+        assert "metadata" not in p_ho_followup
+        assert isinstance(p_ho_followup.get("submission_id"), str) and p_ho_followup["submission_id"]
 
         # Displaced office thread S_o NEVER received the handoff utterance!
         s_o_texts = [m["content"] for m in hermes_srv.session_messages[s_o]]
@@ -803,7 +804,7 @@ async def test_e2e_handoff_confirm_and_return_to_background_before_and_after_exp
     rooms = RoomCoordinator(inactivity_timeout_s=1800.0, clock=clock)
 
     def routing_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         if "bring the kitchen discussion in here" in prompt:
             return {
                 "text": json.dumps(
@@ -1023,7 +1024,7 @@ async def test_e2e_late_reply_and_late_approval_strictly_isolated_across_room_sw
         )
 
     def routing_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         if "bring kitchen here" in prompt:
             return {
                 "text": json.dumps(
@@ -1191,8 +1192,8 @@ async def test_e2e_return_to_background_with_followup_prompt_and_pending_approva
         )
 
     def combined_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        system = str(params.get("system", "")).lower()
-        prompt = str(params.get("prompt", ""))
+        system = str(params.get("instructions") or params.get("system") or "").lower()
+        prompt = str(params.get("input") or params.get("prompt") or "")
         if "approval request" in prompt.lower() or "approval" in system:
             if "yes archive them" in prompt.lower():
                 return {"text": json.dumps({"decision": "once"})}

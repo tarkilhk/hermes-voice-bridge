@@ -205,3 +205,140 @@ async def test_ws_tool_events_and_approval_clarify_server_requests() -> None:
             assert server.approval_responses[0]["approved"] is True
             assert server.clarify_responses[0]["request_id"] == "clr_1"
             assert server.clarify_responses[0]["response"] == "10 minutes"
+
+
+async def test_ws_hermes_1_0_8_wrapped_event_envelope_and_canonical_params() -> None:
+    """Verify real Hermes 1.0.8 method='event' wrapping and strict RPC schemas."""
+    async with FakeHermesServer(token="tok") as server:
+        # Override send_ws_notification to emit Hermes 1.0.8 wrapped event envelopes.
+        async def _wrapped_notify(
+            ws: web.WebSocketResponse, method: str, params: dict[str, Any]
+        ) -> None:
+            if ws.closed:
+                return
+            payload = dict(params)
+            sid = payload.pop("session_id", "")
+            await ws.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"type": method, "session_id": sid, "payload": payload},
+                }
+            )
+
+        server.send_ws_notification = _wrapped_notify  # type: ignore[method-assign]
+
+        async def _wrapped_turn(
+            srv: FakeHermesServer,
+            ws: web.WebSocketResponse,
+            state: FakeSessionState,
+            record: dict[str, Any],
+        ) -> None:
+            sid = state.session_id
+            assert isinstance(record.get("submission_id"), str) and record["submission_id"]
+            assert "metadata" not in record
+            await _wrapped_notify(
+                ws,
+                "approval.request",
+                {
+                    "session_id": sid,
+                    "prompt_id": "prm_1",
+                    "execution_generation": 7,
+                    "command": "echo hi",
+                    "choices": ["once", "deny"],
+                },
+            )
+            await _wrapped_notify(
+                ws,
+                "clarify.request",
+                {
+                    "session_id": sid,
+                    "prompt_id": "clr_2",
+                    "execution_generation": 7,
+                    "question": "Which room?",
+                },
+            )
+            await _wrapped_notify(ws, "message.delta", {"session_id": sid, "text": "Lis"})
+            await _wrapped_notify(
+                ws, "message.complete", {"session_id": sid, "text": "Lisbon"}
+            )
+
+        server.prompt_behavior = _wrapped_turn
+        cfg = BridgeConfig(
+            hermes_base_url=server.base_url,
+            hermes_session_token="tok",
+            hermes_profile="default",
+        )
+
+        async with HermesClient(cfg) as client:
+            created = await client.session_create(metadata={"room_id": "kitchen"})
+            sid = created["session_id"]
+
+            # session.create must not send unknown 'metadata' key
+            create_calls = [p for m, p in server.ws_rpc_calls if m == "session.create"]
+            assert create_calls == [{"profile": "default"}]
+
+            async def _on_approval(req: Any) -> None:
+                await client.approval_respond(
+                    req.request_id,
+                    True,
+                    session_id=req.session_id,
+                    execution_generation=req.params["execution_generation"],
+                    choice="once",
+                )
+
+            async def _on_clarify(req: Any) -> None:
+                await client.clarify_respond(
+                    req.request_id,
+                    "kitchen",
+                    session_id=req.session_id,
+                    execution_generation=req.params["execution_generation"],
+                )
+
+            client.on_server_request("approval", _on_approval)
+            client.on_server_request("clarify", _on_clarify)
+
+            async with client.subscribe_events(session_id=sid) as events:
+                await client.prompt_submit(
+                    sid,
+                    "Capital of Portugal?",
+                    surface="voice-live",
+                    voice_context="Active Room: kitchen",
+                    metadata={"room_id": "kitchen"},
+                )
+                seen: list[str] = []
+                while "message.complete" not in seen:
+                    ev = await asyncio.wait_for(events.get(), timeout=5.0)
+                    seen.append(ev.method)
+
+            assert seen == ["message.delta", "message.complete"]
+            await asyncio.sleep(0.05)
+            assert server.approval_responses[-1] == {
+                "session_id": sid,
+                "execution_generation": 7,
+                "prompt_id": "prm_1",
+                "choice": "once",
+            }
+            assert server.clarify_responses[-1] == {
+                "session_id": sid,
+                "execution_generation": 7,
+                "prompt_id": "clr_2",
+                "answer": "kitchen",
+            }
+
+            # llm.oneshot uses instructions/input/profile (no prompt/system/response_format)
+            await client.llm_oneshot(
+                "check intent", system="return json", response_format={"type": "json_object"}
+            )
+            assert server.oneshot_calls[-1] == {
+                "instructions": "return json",
+                "input": "check intent",
+                "profile": "default",
+            }
+
+            # session.detach sends subscription_id
+            await client.session_detach(sid)
+            detach_calls = [p for m, p in server.ws_rpc_calls if m == "session.detach"]
+            assert detach_calls[-1]["session_id"] == sid
+            assert detach_calls[-1]["subscription_id"] == created["subscription_id"]
+

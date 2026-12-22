@@ -210,7 +210,7 @@ async def test_natural_language_farewell_hangs_up_after_goodbye_playback_without
     """
 
     def farewell_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", ""))
+        prompt = str(params.get("input") or params.get("prompt") or "")
         # Use an unconventional farewell phrasing that has zero standard keywords like "bye/goodbye/hang up".
         if "we're all set for the evening" in prompt.lower():
             return {"text": json.dumps({"farewell": True})}
@@ -353,7 +353,7 @@ async def test_spoken_approval_approve_and_deny_via_oneshot() -> None:
         )
 
     def approval_oneshot(params: dict[str, Any]) -> dict[str, Any]:
-        prompt = str(params.get("prompt", "")).lower()
+        prompt = str(params.get("input") or params.get("prompt") or "").lower()
         if "yes go ahead" in prompt:
             return {"text": json.dumps({"decision": "once"})}
         if "no don't run that" in prompt:
@@ -940,7 +940,7 @@ async def test_farewell_cancelled_if_user_continues_speaking() -> None:
     async with FakeHermesServer(token="cf-tok", auto_trigger_delegation=False) as hermes_srv:
         hermes_srv.oneshot_behavior = lambda params: {
             "text": json.dumps(
-                {"farewell": "done for now" in str(params.get("prompt", "")).lower()}
+                {"farewell": "done for now" in str(params.get("input") or params.get("prompt") or "").lower()}
             )
         }
         cfg = BridgeConfig(

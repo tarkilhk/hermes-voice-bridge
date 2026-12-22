@@ -321,6 +321,7 @@ class FakeHermesServer:
 
         if method == "session.create":
             sid = f"hermes_sess_{uuid.uuid4().hex[:8]}"
+            sub_id = f"sub_{uuid.uuid4().hex[:8]}"
             state = FakeSessionState(
                 session_id=sid,
                 stored_session_id=sid,
@@ -328,10 +329,15 @@ class FakeHermesServer:
                 metadata=dict(params.get("metadata") or {}),
             )
             self.sessions[sid] = state
-            return {"session_id": sid, "stored_session_id": sid, "created": True}
+            return {
+                "session_id": sid,
+                "stored_session_id": sid,
+                "subscription_id": sub_id,
+                "created": True,
+            }
 
         if method == "session.resume":
-            stored_id = str(params.get("stored_session_id", ""))
+            stored_id = str(params.get("session_id") or params.get("stored_session_id") or "")
             state = self.sessions.get(stored_id)
             if state is None:
                 raise ValueError(f"Unknown stored_session_id: {stored_id}")
@@ -339,6 +345,7 @@ class FakeHermesServer:
             return {
                 "session_id": state.session_id,
                 "stored_session_id": state.stored_session_id,
+                "subscription_id": f"sub_{uuid.uuid4().hex[:8]}",
                 "resumed": True,
                 "prompt_count": len(state.prompts),
             }
@@ -384,7 +391,7 @@ class FakeHermesServer:
 
         if method == "approval.respond":
             self.approval_responses.append(dict(params))
-            req_id = str(params.get("request_id", ""))
+            req_id = str(params.get("prompt_id") or params.get("request_id") or "")
             fut = self._pending_server_requests.get(req_id)
             if fut is not None and not fut.done():
                 fut.set_result(dict(params))
@@ -392,7 +399,7 @@ class FakeHermesServer:
 
         if method == "clarify.respond":
             self.clarify_responses.append(dict(params))
-            req_id = str(params.get("request_id", ""))
+            req_id = str(params.get("prompt_id") or params.get("request_id") or "")
             fut = self._pending_server_requests.get(req_id)
             if fut is not None and not fut.done():
                 fut.set_result(dict(params))
@@ -402,7 +409,8 @@ class FakeHermesServer:
             self.oneshot_calls.append(dict(params))
             if self.oneshot_behavior is not None:
                 return self.oneshot_behavior(params)
-            return {"text": f"oneshot:{params.get('prompt', '')}"}
+            text_in = params.get("input") or params.get("prompt") or ""
+            return {"text": f"oneshot:{text_in}"}
 
         raise ValueError(f"Unsupported RPC method: {method}")
 

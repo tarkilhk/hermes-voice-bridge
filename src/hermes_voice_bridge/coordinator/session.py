@@ -10,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
+import numpy as np
+
 from hermes_voice_bridge.config import BridgeConfig
 from hermes_voice_bridge.coordinator.handoff import classify_room_routing_intent
 from hermes_voice_bridge.coordinator.utterance import (
@@ -1026,8 +1028,8 @@ class VoiceCoordinator:
                 voice_conn.send_audio(chunk)
             call.voice_conn = voice_conn
 
-            await self._set_state(call, "listening")
             await self._broadcast_room_status()
+            await self._set_state(call, "listening")
             await self._policy.on_connection_opened(_CallControlAdapter(self, call))
 
             call.voice_event_task = asyncio.create_task(
@@ -1060,9 +1062,18 @@ class VoiceCoordinator:
                 await self._teardown_call(call, reason=code)
 
     async def _run_downlink_audio_loop(self, call: _ActiveCall) -> None:
+        """Forward active downlink PCM16 speech to the room sink while gating idle WebRTC silence.
+
+        Real GPT-Live WebRTC tracks emit continuous 20 ms all-zero PCM16 frames even while silent.
+        Gating sustained silence (after a short hangover) prevents wasted WebSocket traffic and
+        ensures room clients accurately detect playback completion (``playback_done``).
+        """
         voice_conn = call.voice_conn
         if voice_conn is None:
             return
+        silence_peak_threshold = 32  # ~ -60 dBFS; real WebRTC idle frames have peak == 0
+        hangover_frames = 10  # 200 ms at 20 ms/frame so soft tails are never clipped
+        remaining_hangover = 0
         try:
             while not call.closed and voice_conn.is_connected:
                 pcm = await voice_conn.next_output_audio()
@@ -1070,6 +1081,20 @@ class VoiceCoordinator:
                     continue
                 if call.sink.is_closed:
                     break
+
+                usable = len(pcm) - (len(pcm) % AUDIO_SAMPLE_WIDTH)
+                if usable > 0:
+                    peak = int(np.max(np.abs(np.frombuffer(pcm[:usable], dtype="<i2"))))
+                else:
+                    peak = 0
+
+                if peak > silence_peak_threshold:
+                    remaining_hangover = hangover_frames
+                elif remaining_hangover > 0:
+                    remaining_hangover -= 1
+                else:
+                    continue
+
                 await call.sink.send_audio(pcm)
         except asyncio.CancelledError:
             return
@@ -1578,6 +1603,11 @@ class VoiceCoordinator:
                         call, ev.session_id, expected_call_id=expected_call_id
                     ):
                         continue
+
+                    if ev.method == "session.info":
+                        info_gen = ev.params.get("execution_generation")
+                        if isinstance(info_gen, int):
+                            call.active_execution_generation = info_gen
 
                     await self._policy.on_hermes_event(ctrl, ev)
 

@@ -203,8 +203,33 @@
   }
 
   function appendTranscript(speaker, text, roomId) {
+    const roomKey = roomId || "";
+    const last = transcriptLogEl.lastElementChild;
+    if (
+      speaker !== "system" &&
+      last &&
+      last.dataset.speaker === speaker &&
+      last.dataset.roomId === roomKey
+    ) {
+      const body = last.querySelector(".transcript-body");
+      if (body) {
+        const piece = String(text || "");
+        const needsSpace =
+          body.textContent.length > 0 &&
+          piece.length > 0 &&
+          !/^\s/.test(piece) &&
+          !/^[,.\!?;:)\]}'’”]/.test(piece) &&
+          !/\s$/.test(body.textContent);
+        body.textContent += (needsSpace ? " " : "") + piece;
+        transcriptLogEl.scrollTop = transcriptLogEl.scrollHeight;
+        return;
+      }
+    }
+
     const item = document.createElement("li");
     item.className = `transcript-item ${speaker}`;
+    item.dataset.speaker = speaker;
+    item.dataset.roomId = roomKey;
     const roomPrefix = roomId ? `[${roomId}] ` : "";
     if (speaker === "system") {
       item.textContent = `${roomPrefix}${text}`;
@@ -213,7 +238,8 @@
       label.className = "speaker";
       label.textContent = `${roomPrefix}${speaker === "user" ? "You:" : "Hermes:"}`;
       const body = document.createElement("span");
-      body.textContent = text;
+      body.className = "transcript-body";
+      body.textContent = String(text || "").trimStart();
       item.append(label, body);
     }
     transcriptLogEl.appendChild(item);
@@ -278,9 +304,21 @@
     if (!arrayBuffer || arrayBuffer.byteLength < 2) {
       return;
     }
+    const int16 = new Int16Array(arrayBuffer);
+    if (activePlaybackSources.size === 0) {
+      let hasSignal = false;
+      for (let i = 0; i < int16.length; i++) {
+        if (Math.abs(int16[i]) > 32) {
+          hasSignal = true;
+          break;
+        }
+      }
+      if (!hasSignal) {
+        return;
+      }
+    }
     cancelPlaybackDoneTimer();
     const ctx = ensureAudioContext();
-    const int16 = new Int16Array(arrayBuffer);
     const audioBuffer = ctx.createBuffer(1, int16.length, TARGET_SAMPLE_RATE);
     const channelData = audioBuffer.getChannelData(0);
     for (let i = 0; i < int16.length; i++) {

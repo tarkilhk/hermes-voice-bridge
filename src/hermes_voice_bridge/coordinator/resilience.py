@@ -90,6 +90,7 @@ class _PendingServerRequest:
     choices: tuple[str, ...]
     questions: tuple[dict[str, Any], ...]
     structured_questions: bool
+    execution_generation: int | None = None
     spoken_once: bool = False
 
 
@@ -602,10 +603,15 @@ class VoiceResiliencePolicy:
         if not self._matches_active_session(ctrl, request.session_id):
             return
 
-        request_id = request.request_id or _extract_str(request.params, ("request_id", "id"))
+        request_id = request.request_id or _extract_str(
+            request.params, ("prompt_id", "request_id", "id")
+        )
         if not request_id:
             logger.warning("Ignoring Hermes %s request without request_id: %r", request.method, request)
             return
+
+        raw_exec_gen = request.params.get("execution_generation")
+        exec_gen = raw_exec_gen if isinstance(raw_exec_gen, int) else None
 
         if request_id in state.seen_request_ids:
             return
@@ -629,6 +635,7 @@ class VoiceResiliencePolicy:
                 choices=choices,
                 questions=(),
                 structured_questions=False,
+                execution_generation=exec_gen,
             )
             spoken = _format_approval_prompt(pending)
         else:
@@ -643,6 +650,7 @@ class VoiceResiliencePolicy:
                 choices=(),
                 questions=questions,
                 structured_questions=structured,
+                execution_generation=exec_gen,
             )
             spoken = _format_clarify_prompt(pending)
 
@@ -924,6 +932,8 @@ class VoiceResiliencePolicy:
                 False,
                 session_id=pending.session_id or ctrl.hermes_session_id,
                 reason=chosen,
+                execution_generation=pending.execution_generation,
+                choice=chosen,
             )
             if ctrl.active_delegation_id is not None:
                 await ctrl.emit_state("thinking")
@@ -937,6 +947,8 @@ class VoiceResiliencePolicy:
                 True,
                 session_id=pending.session_id or ctrl.hermes_session_id,
                 reason=chosen,
+                execution_generation=pending.execution_generation,
+                choice=chosen,
             )
             if ctrl.active_delegation_id is not None:
                 await ctrl.emit_state("thinking")
@@ -1005,6 +1017,7 @@ class VoiceResiliencePolicy:
                 pending.request_id,
                 response_payload,
                 session_id=pending.session_id or ctrl.hermes_session_id,
+                execution_generation=pending.execution_generation,
             )
             if ctrl.active_delegation_id is not None:
                 await ctrl.emit_state("thinking")
