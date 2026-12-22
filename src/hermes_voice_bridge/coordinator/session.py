@@ -802,10 +802,12 @@ class VoiceCoordinator:
         if call is None or call.closed or call.room_id != room_id:
             return
 
-        if call.active_delegation_id is None:
-            call.assistant_streaming_started = False
-            if call.state == "speaking":
-                await self._set_state(call, "listening")
+        call.assistant_streaming_started = False
+        if call.state == "speaking":
+            next_state: RoomCallState = (
+                "listening" if call.active_delegation_id is None else "thinking"
+            )
+            await self._set_state(call, next_state)
 
         await self._policy.on_playback_done(_CallControlAdapter(self, call))
 
@@ -1005,7 +1007,7 @@ class VoiceCoordinator:
                 delegation_id=settled.delegation_id,
             )
             if consumed:
-                call.accumulator.clear_active_delegation()
+                call.accumulator.set_active_delegation(call.active_delegation_id)
                 return
             await self._start_delegation(call, settled)
             return
@@ -1220,13 +1222,21 @@ class VoiceCoordinator:
 
     async def _perform_barge_in(self, call: _ActiveCall, *, source: str) -> None:
         """Immediately flush room playback, drop stale speech generations, and interrupt Hermes."""
-        call.speech_generation += 1
         call.assistant_streaming_started = False
 
         if call.voice_conn is not None:
             call.voice_conn.clear_output_audio()
 
         await self._send_json(call.sink, {"type": "playback_flush"})
+
+        has_pending_req = getattr(self._policy, "has_pending_server_request", None)
+        if callable(has_pending_req) and has_pending_req():
+            if call.state in ("speaking", "thinking"):
+                await self._set_state(call, "listening")
+            await self._policy.on_barge_in(_CallControlAdapter(self, call), source=source)
+            return
+
+        call.speech_generation += 1
 
         # Capture active delegation state BEFORE cancelling hermes_turn_task (whose finally clears it).
         had_active_delegation = (
