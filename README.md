@@ -1,3 +1,5 @@
+<a href="assets/icons/"><img align="right" src="assets/icons/icon.svg" width="96" height="96" alt="Hermes Voice Bridge icon set"></a>
+
 # Hermes Voice Bridge
 
 Talk to your existing Hermes agent through inexpensive, programmable speakers in different rooms. Each device listens locally for a wake word. Once activated, GPT-Live handles two-way speech and Hermes answers questions, uses tools and applies its usual approval policy. Home Assistant is optional.
@@ -28,6 +30,8 @@ docker compose up --build
 ## Start here
 
 - [Design and acceptance checks](docs/design.md) define the agreed behaviour, including interruptions, memory, room handoffs and timeouts.
+- [Local admin UI](docs/admin-ui.md) describes a future milestone for managing physical speakers and checking connectivity.
+- [Visual design guide](DESIGN.md) shows the Aurora Gold palette, room controls and microphone privacy indicators in light and dark themes.
 - [Glossary](GLOSSARY.md) distinguishes a live voice connection from a room conversation.
 - [Milestone 1 verification report & live runbook](docs/verification/milestone-1.md) maps every acceptance check to offline test results and provides the operator runbook for live ChatGPT subscription testing.
 - [Upstream Hermes & community verification](docs/research/upstream-verification.md) audits Hermes gateway interfaces, `frameless_bidi` protocol details, and community projects.
