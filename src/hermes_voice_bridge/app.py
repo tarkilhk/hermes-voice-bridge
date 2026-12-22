@@ -13,6 +13,8 @@ from typing import Any
 from aiohttp import web
 
 from hermes_voice_bridge.config import BridgeConfig
+from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
+from hermes_voice_bridge.coordinator.rooms import RoomCoordinator
 from hermes_voice_bridge.coordinator.session import (
     ResiliencePolicy,
     RoomSessionProvider,
@@ -53,12 +55,16 @@ class BridgeServer:
         self._owns_hermes = hermes_client is None
         self._hermes = hermes_client or HermesClient(config)
         self._voice_engine: VoiceEngine = voice_engine or GptLiveEngine(self._hermes, config)
+        self._room_provider: RoomSessionProvider = room_provider or RoomCoordinator.from_config(config)
+        self._resilience_policy: ResiliencePolicy = (
+            resilience_policy or VoiceResiliencePolicy(config=config)
+        )
         self._coordinator = VoiceCoordinator(
             config,
             self._hermes,
             self._voice_engine,
-            room_provider=room_provider,
-            resilience_policy=resilience_policy,
+            room_provider=self._room_provider,
+            resilience_policy=self._resilience_policy,
             delegation_settle_s=delegation_settle_s,
             delegation_hold_max_s=delegation_hold_max_s,
             aside_settle_s=aside_settle_s,
