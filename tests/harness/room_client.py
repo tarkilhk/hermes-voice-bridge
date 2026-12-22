@@ -42,6 +42,7 @@ class SimulatedRoomClient:
         self.alerts: list[dict[str, Any]] = []
         self.playback_flushes: list[dict[str, Any]] = []
         self.session_ended_events: list[dict[str, Any]] = []
+        self.room_statuses: list[dict[str, Any]] = []
         self.received_audio_chunks: list[bytes] = []
         self.total_received_audio_bytes: int = 0
         self.closed_by_server: bool = False
@@ -204,6 +205,8 @@ class SimulatedRoomClient:
                             self.playback_flushes.append(frame)
                         elif ftype == "session_ended":
                             self.session_ended_events.append(frame)
+                        elif ftype == "room_status":
+                            self.room_statuses.append(frame)
                         self._condition.notify_all()
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSE,

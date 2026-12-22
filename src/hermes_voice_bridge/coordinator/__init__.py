@@ -7,6 +7,11 @@ from hermes_voice_bridge.coordinator.floor import (
     ProgressCadence,
     VoiceFloor,
 )
+from hermes_voice_bridge.coordinator.handoff import (
+    HandoffAction,
+    HandoffDecision,
+    classify_room_routing_intent,
+)
 from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
 from hermes_voice_bridge.coordinator.rooms import (
     DEFAULT_LIVE_HISTORY_MAX_CHARS,
@@ -50,6 +55,8 @@ __all__ = [
     "DEFAULT_PRECONNECT_MAX_DURATION_S",
     "DEFAULT_PROGRESS_INTERVAL_S",
     "DefaultRoomSessionProvider",
+    "HandoffAction",
+    "HandoffDecision",
     "NullResiliencePolicy",
     "PreConnectAudioBuffer",
     "ProgressCadence",
@@ -67,5 +74,6 @@ __all__ = [
     "VoiceCoordinator",
     "VoiceFloor",
     "VoiceResiliencePolicy",
+    "classify_room_routing_intent",
     "to_live_history",
 ]

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Hermes Voice Bridge — Room Audio Simulator</title>
+    <title>Hermes Voice Bridge — Two-Room Audio Simulator</title>
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
@@ -11,7 +11,7 @@
       <header class="header">
         <div>
           <h1>Hermes Voice Bridge</h1>
-          <p class="subtitle">Temporary room audio simulator (bridge-owned Live voice connection)</p>
+          <p class="subtitle">Two-room audio simulator (bridge-owned Live voice connection, one active audio device at a time)</p>
         </div>
         <div class="badges">
           <span id="ws-status" class="badge badge-muted">WS: disconnected</span>
@@ -19,18 +19,71 @@
         </div>
       </header>
 
+      <section class="rooms-grid" aria-label="Two-room simulator switcher">
+        <article class="card room-card selected" data-room-card="kitchen" id="room-card-kitchen">
+          <div class="room-card-header">
+            <div>
+              <h2>Kitchen</h2>
+              <p class="room-device">Device: <code>kitchen-sim</code></p>
+            </div>
+            <div class="room-card-badges">
+              <span class="badge badge-muted" data-ws-badge="kitchen">disconnected</span>
+              <span class="badge badge-idle" data-live-badge="kitchen" data-state="idle">idle</span>
+            </div>
+          </div>
+          <div class="room-meta">
+            <span class="meta-pill" data-active-conv="kitchen">Room conversation: none</span>
+            <span class="meta-pill" data-bg-conv="kitchen">Background: none</span>
+          </div>
+          <div class="room-card-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-select-room="kitchen">Select Kitchen</button>
+            <button type="button" class="btn btn-primary btn-sm" data-wake-room="kitchen" disabled>Wake Kitchen</button>
+          </div>
+        </article>
+
+        <article class="card room-card" data-room-card="office" id="room-card-office">
+          <div class="room-card-header">
+            <div>
+              <h2>Office</h2>
+              <p class="room-device">Device: <code>office-sim</code></p>
+            </div>
+            <div class="room-card-badges">
+              <span class="badge badge-muted" data-ws-badge="office">disconnected</span>
+              <span class="badge badge-idle" data-live-badge="office" data-state="idle">idle</span>
+            </div>
+          </div>
+          <div class="room-meta">
+            <span class="meta-pill" data-active-conv="office">Room conversation: none</span>
+            <span class="meta-pill" data-bg-conv="office">Background: none</span>
+          </div>
+          <div class="room-card-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-select-room="office">Select Office</button>
+            <button type="button" class="btn btn-primary btn-sm" data-wake-room="office" disabled>Wake Office</button>
+          </div>
+        </article>
+      </section>
+
+      <section id="switch-banner" class="notice hidden" role="status" aria-live="polite">
+        <strong id="switch-title">Active audio device switched</strong>
+        <span id="switch-message"></span>
+      </section>
+
       <section class="card room-bar" aria-label="Room and device selector">
         <div class="field">
-          <label for="room-select">Room</label>
+          <label for="room-select">Selected Room</label>
           <select id="room-select">
-            <option value="kitchen">Kitchen</option>
-            <option value="office">Office</option>
-            <option value="living-room">Living Room</option>
+            <option value="kitchen">Kitchen (kitchen-sim)</option>
+            <option value="office">Office (office-sim)</option>
+            <option value="custom">Custom room...</option>
           </select>
+        </div>
+        <div class="field hidden" id="custom-room-field">
+          <label for="custom-room-input">Custom Room ID</label>
+          <input id="custom-room-input" type="text" placeholder="e.g. living-room" autocomplete="off" />
         </div>
         <div class="field">
           <label for="device-input">Device ID</label>
-          <input id="device-input" type="text" value="kitchen-browser-1" autocomplete="off" />
+          <input id="device-input" type="text" value="kitchen-sim" autocomplete="off" />
         </div>
         <div class="field field-actions">
           <button id="connect-btn" type="button" class="btn btn-secondary">Connect Room</button>
@@ -46,7 +99,7 @@
       <section class="card controls-card" aria-label="Voice controls">
         <div class="indicator-row">
           <span id="listen-dot" class="listen-dot" aria-hidden="true"></span>
-          <span id="status-hint" class="status-hint">Ready. Press Wake and speak immediately in one breath.</span>
+          <span id="status-hint" class="status-hint">Ready. Press Wake in Kitchen or Office and speak immediately in one breath.</span>
         </div>
         <div class="button-row">
           <button id="wake-btn" type="button" class="btn btn-primary" disabled>Wake &amp; Speak</button>
@@ -54,7 +107,7 @@
           <button id="hangup-btn" type="button" class="btn btn-danger" disabled>Hang Up</button>
         </div>
         <p class="privacy-note">
-          No ambient audio is transmitted before wake. Zero audio is recorded or saved locally.
+          No ambient audio is transmitted before wake. Waking another room switches the active audio device without transferring its Room conversation. Zero audio is recorded or saved locally.
         </p>
       </section>
 

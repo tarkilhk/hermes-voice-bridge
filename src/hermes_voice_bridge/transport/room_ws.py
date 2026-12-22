@@ -55,6 +55,7 @@ def create_room_app(
                 "active_room_id": coordinator.active_room_id,
                 "state": coordinator.active_state,
                 "connected_rooms": coordinator.connected_rooms,
+                "rooms": coordinator.get_rooms_snapshot(),
             }
         )
 

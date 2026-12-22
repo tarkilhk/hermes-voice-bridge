@@ -325,6 +325,36 @@ class VoiceResiliencePolicy:
             # any open Hermes Approval or Clarify request.
             await self._cleanup_state(state)
 
+    async def on_session_switched(
+        self, ctrl: CoordinatorControl, previous_session_id: str | None
+    ) -> None:
+        """Reset per-thread floor/progress/pending-request state on Handoff or Background return.
+
+        Never approves, denies, or cancels any pending Approval/Clarify from the displaced thread;
+        Hermes retains it in its originating thread.
+        """
+        _ = (ctrl, previous_session_id)
+        state = self._state
+        if state is None or state.closed:
+            return
+        await self._stop_progress_task(state)
+        state.cadence.stop()
+        state.floor.on_delegation_completed()
+        self._cancel_silence_timer(state)
+        self._cancel_farewell_pending(state)
+        self._clear_idle_utterance(state)
+        state.pending_request = None
+
+    @staticmethod
+    def _matches_active_session(ctrl: CoordinatorControl, incoming_session_id: str | None) -> bool:
+        active_sid = ctrl.hermes_session_id
+        stored_sid = getattr(ctrl, "stored_session_id", None)
+        if not active_sid or not incoming_session_id:
+            return False
+        if incoming_session_id == active_sid:
+            return True
+        return isinstance(stored_sid, str) and incoming_session_id == stored_sid
+
     async def on_user_speech(self, ctrl: CoordinatorControl, event: InputTranscriptEvent) -> None:
         state = self._state
         if state is None or state.closed:
@@ -491,6 +521,8 @@ class VoiceResiliencePolicy:
         state = self._state
         if state is None or state.closed:
             return
+        if not self._matches_active_session(ctrl, event.session_id):
+            return
 
         if event.method in ("tool.start", "tool.progress", "tool.complete", "status.update"):
             note = format_hermes_status_note(event.method, event.params)
@@ -508,6 +540,9 @@ class VoiceResiliencePolicy:
             return
 
         if request.method not in ("approval", "clarify"):
+            return
+
+        if not self._matches_active_session(ctrl, request.session_id):
             return
 
         request_id = request.request_id or _extract_str(request.params, ("request_id", "id"))
@@ -798,7 +833,11 @@ class VoiceResiliencePolicy:
             logger.warning("Approval llm.oneshot interpretation failed: %s", exc)
             parsed = None
 
-        if state.closed or state.pending_request is not pending:
+        if (
+            state.closed
+            or state.pending_request is not pending
+            or not self._matches_active_session(ctrl, pending.session_id)
+        ):
             return
 
         raw_decision = None
@@ -870,7 +909,11 @@ class VoiceResiliencePolicy:
             logger.warning("Clarify llm.oneshot interpretation failed: %s", exc)
             parsed = None
 
-        if state.closed or state.pending_request is not pending:
+        if (
+            state.closed
+            or state.pending_request is not pending
+            or not self._matches_active_session(ctrl, pending.session_id)
+        ):
             return
 
         resolved_flag = parsed.get("resolved") if parsed is not None else False

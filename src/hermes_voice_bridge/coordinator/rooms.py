@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from hermes_voice_bridge.config import (
     DEFAULT_ROOM_INACTIVITY_TIMEOUT_S,
@@ -345,6 +345,251 @@ class RoomCoordinator:
             ):
                 result.append(replace(state))
         return result
+
+    def other_active_room_ids(self, current_room_id: str) -> list[str]:
+        """Return sorted room IDs other than ``current_room_id`` with unexpired Room conversations."""
+        now = self._clock()
+        result: list[str] = []
+        for room_id in sorted(self._rooms.keys()):
+            if room_id == current_room_id:
+                continue
+            state = self._rooms[room_id]
+            if state.active_session_id is None:
+                continue
+            if not self.is_session_expired(state.active_last_activity_at, now=now):
+                result.append(room_id)
+        return result
+
+    def has_expired_background(self, room_id: str) -> bool:
+        """Return True if ``room_id`` has a displaced Background conversation that has expired."""
+        state = self._rooms.get(room_id)
+        if state is None or state.background_session_id is None:
+            return False
+        return self.is_session_expired(state.background_last_activity_at)
+
+    def has_routing_candidates(self, current_room_id: str) -> bool:
+        """Return True iff Handoff or Background return routing could apply for ``current_room_id``.
+
+        Returns False on ordinary single-room turns (zero other active rooms and no displaced
+        Background conversation in ``current_room_id``) so single-room requests pay zero extra
+        ``llm.oneshot`` latency. Returns True when any other room has an unexpired Room
+        conversation OR ``current_room_id`` has a Background conversation (including recently
+        expired so an explicit return request gets a clean refusal rather than leaking into the
+        wrong thread).
+        """
+        if self.other_active_room_ids(current_room_id):
+            return True
+        state = self._rooms.get(current_room_id)
+        return state is not None and state.background_session_id is not None
+
+    def get_room_summary(self, room_id: str) -> dict[str, Any]:
+        """Return non-sensitive Room conversation and Background conversation status metadata."""
+        now = self._clock()
+        state = self._rooms.get(room_id)
+        has_active = (
+            state is not None
+            and state.active_session_id is not None
+            and not self.is_session_expired(state.active_last_activity_at, now=now)
+        )
+        has_bg_slot = state is not None and state.background_session_id is not None
+        bg_active = (
+            has_bg_slot
+            and state is not None
+            and not self.is_session_expired(state.background_last_activity_at, now=now)
+        )
+        bg_expired = has_bg_slot and not bg_active
+        return {
+            "room_id": room_id,
+            "active_session_id": state.active_session_id if has_active and state else None,
+            "has_active_conversation": has_active,
+            "has_background_conversation": bg_active,
+            "background_expired": bg_expired,
+            "other_active_rooms": self.other_active_room_ids(room_id),
+        }
+
+    async def handoff(
+        self,
+        hermes: HermesClient,
+        *,
+        source_room_id: str,
+        dest_room_id: str,
+        dest_device_id: str | None = None,
+    ) -> RoomSessionHandle | None:
+        """Move ``source_room_id``'s unexpired Room conversation to ``dest_room_id``.
+
+        Moves the thread rather than copying or merging:
+        - ``source_room_id``'s ``active_session_id`` and ``active_last_activity_at`` become
+          ``None`` so the next normal wake in ``source_room_id`` starts a fresh Room conversation.
+        - ``dest_room_id``'s previous unexpired ``active_session_id`` (if any) becomes
+          ``dest_room_id``'s Background conversation, preserving its OWN independent
+          ``background_last_activity_at`` timestamp.
+        - Resumes the moved session via ``hermes.session_resume`` and returns a
+          ``RoomSessionHandle`` carrying ``dest_room_id`` / ``dest_device_id`` context.
+        """
+        if not source_room_id or not dest_room_id or source_room_id == dest_room_id:
+            return None
+
+        now = self._clock()
+        source_state = self._rooms.get(source_room_id)
+        if source_state is None or source_state.active_session_id is None:
+            return None
+        if self.is_session_expired(source_state.active_last_activity_at, now=now):
+            return None
+
+        moved_stored_id = source_state.active_session_id
+        try:
+            snapshot = await hermes.session_resume(moved_stored_id)
+        except HermesRpcError as exc:
+            logger.warning(
+                "Handoff from %s to %s failed while resuming session %s: %s",
+                source_room_id,
+                dest_room_id,
+                moved_stored_id,
+                exc,
+            )
+            return None
+
+        runtime_sid = _extract_str(snapshot, "session_id") or moved_stored_id
+        stored_sid = _extract_str(snapshot, "stored_session_id") or moved_stored_id
+        raw_messages = _extract_snapshot_messages(snapshot)
+        history = to_live_history(
+            raw_messages,
+            max_messages=self._history_max_messages,
+            max_chars=self._history_max_chars,
+        )
+
+        # Clear source room's active thread (move, never copy).
+        source_state.active_session_id = None
+        source_state.active_last_activity_at = None
+        self._active_runtime_ids.pop(source_room_id, None)
+
+        dest_state = self._rooms.get(dest_room_id)
+        if dest_state is None:
+            dest_state = RoomState(room_id=dest_room_id)
+            self._rooms[dest_room_id] = dest_state
+
+        # Park destination room's previous unexpired Room conversation as its Background
+        # conversation, preserving its OWN independent inactivity timestamp.
+        if (
+            dest_state.active_session_id is not None
+            and dest_state.active_session_id != stored_sid
+            and not self.is_session_expired(dest_state.active_last_activity_at, now=now)
+        ):
+            dest_state.background_session_id = dest_state.active_session_id
+            dest_state.background_last_activity_at = dest_state.active_last_activity_at
+
+        dest_state.active_session_id = stored_sid
+        dest_state.active_last_activity_at = now
+        if dest_device_id is not None:
+            dest_state.last_device_id = dest_device_id
+        self._active_runtime_ids[dest_room_id] = runtime_sid
+        self._save_state()
+
+        metadata: dict[str, Any] = {"handed_off_from": source_room_id}
+        exec_gen = snapshot.get("execution_generation")
+        if isinstance(exec_gen, int):
+            metadata["execution_generation"] = exec_gen
+
+        return RoomSessionHandle(
+            room_id=dest_room_id,
+            device_id=dest_device_id or dest_state.last_device_id,
+            hermes_session_id=runtime_sid,
+            stored_session_id=stored_sid,
+            resumed=True,
+            voice_history=history,
+            extra_voice_context=(
+                f"Handoff from {source_room_id}: continuing the Room conversation started in "
+                f"{source_room_id}; user is now speaking from {dest_room_id}."
+            ),
+            metadata=metadata,
+        )
+
+    async def return_to_background(
+        self,
+        hermes: HermesClient,
+        *,
+        room_id: str,
+        device_id: str | None = None,
+    ) -> tuple[RoomSessionHandle | None, Literal["restored", "expired", "none"]]:
+        """Restore ``room_id``'s displaced Background conversation if its own timer has not expired.
+
+        - If no Background conversation exists: returns ``(None, "none")``.
+        - If the Background conversation's independent inactivity timer has expired: returns
+          ``(None, "expired")`` without deleting Hermes history or touching Long-term memory.
+        - If unexpired: swaps ``active_session_id`` <-> ``background_session_id`` (preserving
+          the displaced active thread's own independent inactivity timestamp), resumes the
+          restored session, and returns ``(handle, "restored")``.
+        """
+        state = self._rooms.get(room_id)
+        if state is None or state.background_session_id is None:
+            return None, "none"
+
+        now = self._clock()
+        if self.is_session_expired(state.background_last_activity_at, now=now):
+            # Never delete Hermes chat history or mutate Long-term memory on expiry.
+            return None, "expired"
+
+        bg_stored_id = state.background_session_id
+        try:
+            snapshot = await hermes.session_resume(bg_stored_id)
+        except HermesRpcError as exc:
+            logger.warning(
+                "Return to Background conversation %s in room %s failed on session.resume: %s",
+                bg_stored_id,
+                room_id,
+                exc,
+            )
+            return None, "expired"
+
+        runtime_sid = _extract_str(snapshot, "session_id") or bg_stored_id
+        stored_sid = _extract_str(snapshot, "stored_session_id") or bg_stored_id
+        raw_messages = _extract_snapshot_messages(snapshot)
+        history = to_live_history(
+            raw_messages,
+            max_messages=self._history_max_messages,
+            max_chars=self._history_max_chars,
+        )
+
+        # Swap active <-> background while preserving the displaced thread's own timer!
+        displaced_active_id = state.active_session_id
+        displaced_active_ts = state.active_last_activity_at
+
+        state.active_session_id = stored_sid
+        state.active_last_activity_at = now
+        if (
+            displaced_active_id is not None
+            and displaced_active_id != stored_sid
+            and not self.is_session_expired(displaced_active_ts, now=now)
+        ):
+            state.background_session_id = displaced_active_id
+            state.background_last_activity_at = displaced_active_ts
+        else:
+            state.background_session_id = None
+            state.background_last_activity_at = None
+
+        if device_id is not None:
+            state.last_device_id = device_id
+        self._active_runtime_ids[room_id] = runtime_sid
+        self._save_state()
+
+        metadata: dict[str, Any] = {"returned_from_background": True}
+        exec_gen = snapshot.get("execution_generation")
+        if isinstance(exec_gen, int):
+            metadata["execution_generation"] = exec_gen
+
+        return (
+            RoomSessionHandle(
+                room_id=room_id,
+                device_id=device_id or state.last_device_id,
+                hermes_session_id=runtime_sid,
+                stored_session_id=stored_sid,
+                resumed=True,
+                voice_history=history,
+                extra_voice_context=f"Returned to previous Background conversation in {room_id}.",
+                metadata=metadata,
+            ),
+            "restored",
+        )
 
     def _matches_active_session(
         self,

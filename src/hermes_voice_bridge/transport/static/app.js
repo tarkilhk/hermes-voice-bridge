@@ -1,4 +1,4 @@
-/* Dependency-free browser room audio simulator for Hermes Voice Bridge.
+/* Dependency-free two-room browser audio simulator for Hermes Voice Bridge.
  * Connects ONLY to the bridge's /ws/room/{room_id} endpoint; never talks to GPT-Live directly.
  * Zero local audio recordings — all buffers stay bounded in memory and discard immediately.
  */
@@ -7,8 +7,14 @@
   "use strict";
 
   const TARGET_SAMPLE_RATE = 24000;
+  const DEFAULT_ROOMS = {
+    kitchen: "kitchen-sim",
+    office: "office-sim",
+  };
 
   const roomSelect = document.getElementById("room-select");
+  const customRoomField = document.getElementById("custom-room-field");
+  const customRoomInput = document.getElementById("custom-room-input");
   const deviceInput = document.getElementById("device-input");
   const connectBtn = document.getElementById("connect-btn");
   const wakeBtn = document.getElementById("wake-btn");
@@ -24,10 +30,15 @@
   const alertCodeEl = document.getElementById("alert-code");
   const alertMessageEl = document.getElementById("alert-message");
   const alertDismissEl = document.getElementById("alert-dismiss");
+  const switchBannerEl = document.getElementById("switch-banner");
+  const switchMessageEl = document.getElementById("switch-message");
 
-  let ws = null;
-  let callState = "idle";
+  // Per-room WebSocket & conversation status registry.
+  const roomSessions = new Map();
+  let selectedRoomId = "kitchen";
+  let liveRoomId = null;
   let micActive = false;
+  let micRoomId = null;
 
   // Web Audio capture & playback state (ephemeral in-memory only).
   let audioCtx = null;
@@ -36,6 +47,34 @@
   let captureNode = null;
   let nextPlayTime = 0;
   const activePlaybackSources = new Set();
+
+  function getOrCreateRoomRecord(roomId, defaultDeviceId) {
+    let rec = roomSessions.get(roomId);
+    if (!rec) {
+      rec = {
+        roomId,
+        deviceId: defaultDeviceId || DEFAULT_ROOMS[roomId] || `${roomId}-sim`,
+        ws: null,
+        connected: false,
+        state: "idle",
+        hasActiveConversation: false,
+        hasBackgroundConversation: false,
+        backgroundExpired: false,
+      };
+      roomSessions.set(roomId, rec);
+    } else if (defaultDeviceId) {
+      rec.deviceId = defaultDeviceId;
+    }
+    return rec;
+  }
+
+  function currentRoomId() {
+    if (roomSelect.value === "custom") {
+      const custom = (customRoomInput.value || "").trim();
+      return custom || "living-room";
+    }
+    return roomSelect.value.trim() || "kitchen";
+  }
 
   function ensureAudioContext() {
     if (!audioCtx) {
@@ -48,54 +87,128 @@
     return audioCtx;
   }
 
-  function setWsConnected(connected) {
-    wsStatusEl.textContent = connected ? "WS: connected" : "WS: disconnected";
-    wsStatusEl.className = connected ? "badge badge-connected" : "badge badge-muted";
-    connectBtn.textContent = connected ? "Disconnect" : "Connect Room";
-    updateButtons();
+  function showSwitchNotice(fromRoom, toRoom) {
+    if (!switchBannerEl || !switchMessageEl) {
+      return;
+    }
+    switchMessageEl.textContent =
+      `Live voice connection moved from "${fromRoom}" to "${toRoom}". ` +
+      `"${fromRoom}" stays idle with its own independent Room conversation.`;
+    switchBannerEl.classList.remove("hidden");
   }
 
-  function setCallState(nextState) {
-    callState = nextState;
-    callStateEl.textContent = nextState;
-    callStateEl.dataset.state = nextState;
+  function hideSwitchNotice() {
+    if (switchBannerEl) {
+      switchBannerEl.classList.add("hidden");
+    }
+  }
+
+  function renderRoomCard(roomId) {
+    const rec = getOrCreateRoomRecord(roomId);
+    const card = document.querySelector(`[data-room-card="${roomId}"]`);
+    if (!card) {
+      return;
+    }
+
+    card.classList.toggle("selected", selectedRoomId === roomId);
+    card.classList.toggle("live-active", rec.state !== "idle");
+
+    const wsBadge = card.querySelector(`[data-ws-badge="${roomId}"]`);
+    if (wsBadge) {
+      wsBadge.textContent = rec.connected ? "connected" : "disconnected";
+      wsBadge.className = rec.connected ? "badge badge-connected" : "badge badge-muted";
+    }
+
+    const liveBadge = card.querySelector(`[data-live-badge="${roomId}"]`);
+    if (liveBadge) {
+      liveBadge.textContent = rec.state;
+      liveBadge.dataset.state = rec.state;
+      liveBadge.className = "badge badge-idle";
+    }
+
+    const activeConvEl = card.querySelector(`[data-active-conv="${roomId}"]`);
+    if (activeConvEl) {
+      activeConvEl.textContent = rec.hasActiveConversation
+        ? "Room conversation: active"
+        : "Room conversation: none";
+      activeConvEl.classList.toggle("pill-active", rec.hasActiveConversation);
+    }
+
+    const bgConvEl = card.querySelector(`[data-bg-conv="${roomId}"]`);
+    if (bgConvEl) {
+      if (rec.hasBackgroundConversation) {
+        bgConvEl.textContent = "Background: available";
+        bgConvEl.classList.add("pill-bg");
+        bgConvEl.classList.remove("pill-expired");
+      } else if (rec.backgroundExpired) {
+        bgConvEl.textContent = "Background: expired";
+        bgConvEl.classList.remove("pill-bg");
+        bgConvEl.classList.add("pill-expired");
+      } else {
+        bgConvEl.textContent = "Background: none";
+        bgConvEl.classList.remove("pill-bg", "pill-expired");
+      }
+    }
+
+    const wakeRoomBtn = card.querySelector(`[data-wake-room="${roomId}"]`);
+    if (wakeRoomBtn) {
+      wakeRoomBtn.disabled = !rec.connected || rec.state !== "idle";
+    }
+  }
+
+  function renderAllUI() {
+    renderRoomCard("kitchen");
+    renderRoomCard("office");
+
+    const selected = getOrCreateRoomRecord(selectedRoomId);
+    const activeRec = liveRoomId ? roomSessions.get(liveRoomId) : null;
+    const displayState = activeRec ? activeRec.state : selected.state;
+
+    wsStatusEl.textContent = selected.connected
+      ? `WS (${selected.roomId}): connected`
+      : `WS (${selected.roomId}): disconnected`;
+    wsStatusEl.className = selected.connected ? "badge badge-connected" : "badge badge-muted";
+    connectBtn.textContent = selected.connected ? "Disconnect Room" : "Connect Room";
+
+    callStateEl.textContent = liveRoomId ? `${liveRoomId}: ${displayState}` : displayState;
+    callStateEl.dataset.state = displayState;
 
     listenDotEl.className = "listen-dot";
-    if (nextState === "connecting") {
+    if (displayState === "connecting") {
       listenDotEl.classList.add("connecting");
-      statusHintEl.textContent = "Connecting to Voice — keep speaking, early audio is buffered.";
-    } else if (nextState === "listening") {
+      statusHintEl.textContent = `Connecting ${liveRoomId || selected.roomId} — keep speaking, early audio is buffered.`;
+    } else if (displayState === "listening") {
       listenDotEl.classList.add("active");
-      statusHintEl.textContent = "Listening live.";
-    } else if (nextState === "thinking") {
+      statusHintEl.textContent = `Listening live in ${liveRoomId || selected.roomId}.`;
+    } else if (displayState === "thinking") {
       listenDotEl.classList.add("active");
-      statusHintEl.textContent = "Hermes is working on your request...";
-    } else if (nextState === "speaking") {
+      statusHintEl.textContent = `Hermes is working in ${liveRoomId || selected.roomId}...`;
+    } else if (displayState === "speaking") {
       listenDotEl.classList.add("active");
-      statusHintEl.textContent = "Speaking reply. Click Barge In or speak to interrupt.";
+      statusHintEl.textContent = `Speaking in ${liveRoomId || selected.roomId}. Click Barge In or speak to interrupt.`;
     } else {
-      statusHintEl.textContent = "Ready. Press Wake and speak immediately in one breath.";
+      statusHintEl.textContent =
+        `Ready in ${selected.roomId}. Press Wake & Speak (or Wake Kitchen / Wake Office) in one breath.`;
     }
-    updateButtons();
+
+    const selectedWsOpen = selected.ws !== null && selected.ws.readyState === WebSocket.OPEN;
+    const selectedActive = selected.state !== "idle";
+    const anyLive = activeRec !== null && activeRec.state !== "idle";
+    wakeBtn.disabled = !selectedWsOpen || selectedActive;
+    bargeInBtn.disabled = !anyLive;
+    hangupBtn.disabled = !anyLive;
   }
 
-  function updateButtons() {
-    const wsOpen = ws !== null && ws.readyState === WebSocket.OPEN;
-    const active = callState !== "idle";
-    wakeBtn.disabled = !wsOpen || active;
-    bargeInBtn.disabled = !wsOpen || !active;
-    hangupBtn.disabled = !wsOpen || !active;
-  }
-
-  function appendTranscript(speaker, text) {
+  function appendTranscript(speaker, text, roomId) {
     const item = document.createElement("li");
     item.className = `transcript-item ${speaker}`;
+    const roomPrefix = roomId ? `[${roomId}] ` : "";
     if (speaker === "system") {
-      item.textContent = text;
+      item.textContent = `${roomPrefix}${text}`;
     } else {
       const label = document.createElement("span");
       label.className = "speaker";
-      label.textContent = speaker === "user" ? "You:" : "Hermes:";
+      label.textContent = `${roomPrefix}${speaker === "user" ? "You:" : "Hermes:"}`;
       const body = document.createElement("span");
       body.textContent = text;
       item.append(label, body);
@@ -150,7 +263,7 @@
     nextPlayTime = 0;
   }
 
-  function schedulePcm16Playback(arrayBuffer) {
+  function schedulePcm16Playback(roomId, arrayBuffer) {
     if (!arrayBuffer || arrayBuffer.byteLength < 2) {
       return;
     }
@@ -173,18 +286,20 @@
     activePlaybackSources.add(source);
     source.onended = () => {
       activePlaybackSources.delete(source);
-      if (activePlaybackSources.size === 0 && ws && ws.readyState === WebSocket.OPEN) {
+      const rec = roomSessions.get(roomId);
+      if (activePlaybackSources.size === 0 && rec && rec.ws && rec.ws.readyState === WebSocket.OPEN) {
         nextPlayTime = 0;
-        if (callState === "speaking") {
-          ws.send(JSON.stringify({ type: "playback_done" }));
+        if (rec.state === "speaking") {
+          rec.ws.send(JSON.stringify({ type: "playback_done" }));
         }
       }
     };
     source.start(startAt);
   }
 
-  async function startMicCapture({ activateImmediately = true } = {}) {
-    if (micActive) {
+  async function startMicCapture(roomId, { activateImmediately = true } = {}) {
+    micRoomId = roomId;
+    if (micActive && micStream) {
       return;
     }
     const ctx = ensureAudioContext();
@@ -204,18 +319,19 @@
       await ctx.audioWorklet.addModule("/static/audio-worklet.js");
       const workletNode = new AudioWorkletNode(ctx, "pcm24k-capture-processor");
       workletNode.port.onmessage = (event) => {
-        if (micActive && ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(event.data);
+        const rec = micRoomId ? roomSessions.get(micRoomId) : null;
+        if (micActive && rec && rec.ws && rec.ws.readyState === WebSocket.OPEN) {
+          rec.ws.send(event.data);
         }
       };
       micSourceNode.connect(workletNode);
       captureNode = workletNode;
     } else {
-      // Fallback for non-secure local contexts where AudioWorklet is unavailable.
       const processor = ctx.createScriptProcessor(2048, 1, 1);
       const ratio = ctx.sampleRate / TARGET_SAMPLE_RATE;
       processor.onaudioprocess = (event) => {
-        if (!micActive || !ws || ws.readyState !== WebSocket.OPEN) {
+        const rec = micRoomId ? roomSessions.get(micRoomId) : null;
+        if (!micActive || !rec || !rec.ws || rec.ws.readyState !== WebSocket.OPEN) {
           return;
         }
         const input = event.inputBuffer.getChannelData(0);
@@ -225,7 +341,7 @@
           const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
           out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
         }
-        ws.send(out.buffer);
+        rec.ws.send(out.buffer);
       };
       micSourceNode.connect(processor);
       processor.connect(ctx.destination);
@@ -237,8 +353,12 @@
     }
   }
 
-  function stopMicCapture() {
+  function stopMicCapture(onlyIfRoomId = null) {
+    if (onlyIfRoomId && micRoomId !== onlyIfRoomId) {
+      return;
+    }
     micActive = false;
+    micRoomId = null;
     if (captureNode) {
       try {
         captureNode.disconnect();
@@ -263,52 +383,95 @@
     }
   }
 
-  function disconnectRoom() {
-    stopMicCapture();
-    flushPlayback();
-    if (ws) {
-      const closing = ws;
-      ws = null;
-      closing.close();
-    }
-    setWsConnected(false);
-    setCallState("idle");
-  }
-
-  function connectRoom() {
-    if (ws) {
-      disconnectRoom();
+  function applyRoomsSnapshot(roomsMap) {
+    if (!roomsMap || typeof roomsMap !== "object") {
       return;
     }
-    const roomId = roomSelect.value.trim();
-    const deviceId = deviceInput.value.trim() || `${roomId}-browser-1`;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${window.location.host}/ws/room/${encodeURIComponent(roomId)}?device_id=${encodeURIComponent(deviceId)}`;
+    for (const [rid, info] of Object.entries(roomsMap)) {
+      if (!info || typeof info !== "object") {
+        continue;
+      }
+      const rec = getOrCreateRoomRecord(rid, info.device_id || undefined);
+      rec.hasActiveConversation = Boolean(info.has_active_conversation);
+      rec.hasBackgroundConversation = Boolean(info.has_background_conversation);
+      rec.backgroundExpired = Boolean(info.background_expired);
+      if (typeof info.state === "string") {
+        rec.state = info.state;
+      }
+      if (info.live) {
+        liveRoomId = rid;
+      } else if (liveRoomId === rid) {
+        liveRoomId = null;
+      }
+    }
+    renderAllUI();
+  }
 
-    ws = new WebSocket(url);
+  function disconnectRoom(roomId) {
+    const rec = roomSessions.get(roomId);
+    if (!rec) {
+      return;
+    }
+    stopMicCapture(roomId);
+    if (liveRoomId === roomId) {
+      flushPlayback();
+      liveRoomId = null;
+    }
+    if (rec.ws) {
+      const closing = rec.ws;
+      rec.ws = null;
+      closing.close();
+    }
+    rec.connected = false;
+    rec.state = "idle";
+    renderAllUI();
+  }
+
+  function connectRoom(roomId, deviceId) {
+    const targetRoom = (roomId || currentRoomId()).trim();
+    if (!targetRoom) {
+      return;
+    }
+    const targetDevice = (deviceId || DEFAULT_ROOMS[targetRoom] || `${targetRoom}-sim`).trim();
+    const rec = getOrCreateRoomRecord(targetRoom, targetDevice);
+    if (rec.ws && (rec.ws.readyState === WebSocket.OPEN || rec.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/ws/room/${encodeURIComponent(targetRoom)}?device_id=${encodeURIComponent(targetDevice)}`;
+    const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
+    rec.ws = ws;
 
     ws.addEventListener("open", () => {
-      setWsConnected(true);
-      appendTranscript("system", `Connected to room "${roomId}" as "${deviceId}".`);
+      rec.connected = true;
+      appendTranscript("system", `Connected as "${targetDevice}".`, targetRoom);
+      renderAllUI();
     });
 
     ws.addEventListener("close", () => {
-      stopMicCapture();
-      flushPlayback();
-      ws = null;
-      setWsConnected(false);
-      setCallState("idle");
-      appendTranscript("system", "Room WebSocket closed.");
+      stopMicCapture(targetRoom);
+      if (liveRoomId === targetRoom) {
+        flushPlayback();
+        liveRoomId = null;
+      }
+      if (rec.ws === ws) {
+        rec.ws = null;
+      }
+      rec.connected = false;
+      rec.state = "idle";
+      appendTranscript("system", "Room WebSocket closed.", targetRoom);
+      renderAllUI();
     });
 
     ws.addEventListener("error", () => {
-      showAlert("voice_error", "Room WebSocket connection error.");
+      showAlert("voice_error", `Room "${targetRoom}" WebSocket connection error.`);
     });
 
     ws.addEventListener("message", (event) => {
       if (event.data instanceof ArrayBuffer) {
-        schedulePcm16Playback(event.data);
+        schedulePcm16Playback(targetRoom, event.data);
         return;
       }
       let frame;
@@ -322,84 +485,210 @@
       }
 
       switch (frame.type) {
-        case "state":
-          setCallState(frame.state || "idle");
-          if (frame.state === "idle") {
-            stopMicCapture();
+        case "state": {
+          const nextState = frame.state || "idle";
+          rec.state = nextState;
+          if (nextState !== "idle") {
+            if (liveRoomId && liveRoomId !== targetRoom) {
+              showSwitchNotice(liveRoomId, targetRoom);
+            }
+            liveRoomId = targetRoom;
+          } else {
+            if (liveRoomId === targetRoom) {
+              liveRoomId = null;
+            }
+            stopMicCapture(targetRoom);
+          }
+          renderAllUI();
+          break;
+        }
+        case "room_status": {
+          if (frame.active_room_id !== undefined) {
+            liveRoomId = frame.active_room_id || null;
+          }
+          if (frame.rooms) {
+            applyRoomsSnapshot(frame.rooms);
+          } else {
+            renderAllUI();
           }
           break;
+        }
         case "transcript":
           if (frame.text) {
-            appendTranscript(frame.speaker === "user" ? "user" : "assistant", frame.text);
+            appendTranscript(
+              frame.speaker === "user" ? "user" : "assistant",
+              frame.text,
+              targetRoom,
+            );
           }
           break;
         case "playback_flush":
-          flushPlayback();
+          if (liveRoomId === targetRoom) {
+            flushPlayback();
+          }
           break;
         case "alert":
-          showAlert(frame.code || "voice_error", frame.message || "Voice alert");
+          showAlert(frame.code || "voice_error", `[${targetRoom}] ${frame.message || "Voice alert"}`);
           break;
-        case "session_ended":
-          stopMicCapture();
-          flushPlayback();
-          appendTranscript("system", `Live voice connection ended (${frame.reason || "closed"}).`);
+        case "session_ended": {
+          stopMicCapture(targetRoom);
+          if (liveRoomId === targetRoom) {
+            flushPlayback();
+            liveRoomId = null;
+          }
+          rec.state = "idle";
+          const reason = frame.reason || "closed";
+          appendTranscript("system", `Live voice connection ended (${reason}).`, targetRoom);
+          if (reason === "switched_room") {
+            appendTranscript(
+              "system",
+              "Active audio device switched to another room (this room's conversation stays independent).",
+              targetRoom,
+            );
+          }
+          renderAllUI();
           break;
+        }
         default:
           break;
       }
     });
   }
 
-  roomSelect.addEventListener("change", () => {
-    deviceInput.value = `${roomSelect.value}-browser-1`;
-    if (ws) {
-      disconnectRoom();
-      connectRoom();
+  function selectRoom(roomId) {
+    selectedRoomId = roomId;
+    if (roomId === "kitchen" || roomId === "office") {
+      roomSelect.value = roomId;
+      customRoomField.classList.add("hidden");
+    } else {
+      roomSelect.value = "custom";
+      customRoomField.classList.remove("hidden");
+      customRoomInput.value = roomId;
     }
-  });
+    const rec = getOrCreateRoomRecord(roomId);
+    deviceInput.value = rec.deviceId;
+    renderAllUI();
+  }
 
-  connectBtn.addEventListener("click", connectRoom);
-
-  wakeBtn.addEventListener("click", async () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+  async function wakeRoom(roomId) {
+    const rec = getOrCreateRoomRecord(roomId);
+    if (!rec.ws || rec.ws.readyState !== WebSocket.OPEN) {
+      connectRoom(roomId, rec.deviceId);
+      showAlert("voice_error", `Room "${roomId}" is connecting — press Wake again once connected.`);
       return;
     }
     hideAlert();
-    const deviceId = deviceInput.value.trim() || `${roomSelect.value}-browser-1`;
+    if (liveRoomId && liveRoomId !== roomId) {
+      flushPlayback();
+      showSwitchNotice(liveRoomId, roomId);
+    } else {
+      hideSwitchNotice();
+    }
+    selectRoom(roomId);
+    const deviceId =
+      roomId === selectedRoomId
+        ? deviceInput.value.trim() || rec.deviceId
+        : rec.deviceId;
+    rec.deviceId = deviceId;
     try {
-      // Prepare mic capture, send wake first so bridge enters connecting & buffers early PCM16,
-      // then enable immediate audio streaming for one-breath wake-and-speak.
-      await startMicCapture({ activateImmediately: false });
-      ws.send(JSON.stringify({ type: "wake", device_id: deviceId }));
+      await startMicCapture(roomId, { activateImmediately: false });
+      rec.ws.send(JSON.stringify({ type: "wake", device_id: deviceId }));
       micActive = true;
     } catch (err) {
-      stopMicCapture();
+      stopMicCapture(roomId);
       showAlert("voice_error", `Microphone error: ${err.message || err}`);
     }
+  }
+
+  // Wire room cards (Kitchen / Office).
+  document.querySelectorAll("[data-select-room]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rid = btn.getAttribute("data-select-room");
+      if (rid) {
+        selectRoom(rid);
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-wake-room]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rid = btn.getAttribute("data-wake-room");
+      if (rid) {
+        wakeRoom(rid);
+      }
+    });
+  });
+
+  roomSelect.addEventListener("change", () => {
+    if (roomSelect.value === "custom") {
+      customRoomField.classList.remove("hidden");
+      const custom = (customRoomInput.value || "").trim() || "living-room";
+      customRoomInput.value = custom;
+      selectedRoomId = custom;
+      const rec = getOrCreateRoomRecord(custom);
+      deviceInput.value = rec.deviceId;
+    } else {
+      customRoomField.classList.add("hidden");
+      selectRoom(roomSelect.value);
+    }
+    renderAllUI();
+  });
+
+  customRoomInput.addEventListener("input", () => {
+    if (roomSelect.value === "custom") {
+      const custom = (customRoomInput.value || "").trim();
+      if (custom) {
+        selectedRoomId = custom;
+        deviceInput.value = `${custom}-sim`;
+        renderAllUI();
+      }
+    }
+  });
+
+  connectBtn.addEventListener("click", () => {
+    const rid = currentRoomId();
+    selectedRoomId = rid;
+    const rec = getOrCreateRoomRecord(rid, deviceInput.value.trim() || `${rid}-sim`);
+    if (rec.connected) {
+      disconnectRoom(rid);
+    } else {
+      connectRoom(rid, deviceInput.value.trim() || rec.deviceId);
+    }
+  });
+
+  wakeBtn.addEventListener("click", () => {
+    wakeRoom(selectedRoomId);
   });
 
   bargeInBtn.addEventListener("click", () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    const targetId = liveRoomId || selectedRoomId;
+    const rec = roomSessions.get(targetId);
+    if (!rec || !rec.ws || rec.ws.readyState !== WebSocket.OPEN) {
       return;
     }
     flushPlayback();
-    ws.send(JSON.stringify({ type: "barge_in" }));
+    rec.ws.send(JSON.stringify({ type: "barge_in" }));
   });
 
   hangupBtn.addEventListener("click", () => {
-    stopMicCapture();
+    const targetId = liveRoomId || selectedRoomId;
+    stopMicCapture(targetId);
     flushPlayback();
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "hangup" }));
+    const rec = roomSessions.get(targetId);
+    if (rec && rec.ws && rec.ws.readyState === WebSocket.OPEN) {
+      rec.ws.send(JSON.stringify({ type: "hangup" }));
     }
   });
 
   clearLogBtn.addEventListener("click", () => {
     transcriptLogEl.innerHTML = "";
+    hideSwitchNotice();
   });
 
   alertDismissEl.addEventListener("click", hideAlert);
 
-  // Auto-connect to the default room on page load for smooth single-click testing.
-  connectRoom();
+  // Auto-connect both default simulated rooms (kitchen & office) for instant two-room testing.
+  connectRoom("kitchen", DEFAULT_ROOMS.kitchen);
+  connectRoom("office", DEFAULT_ROOMS.office);
+  selectRoom("kitchen");
 })();

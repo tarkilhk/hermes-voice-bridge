@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from hermes_voice_bridge.config import BridgeConfig
+from hermes_voice_bridge.coordinator.handoff import classify_room_routing_intent
 from hermes_voice_bridge.coordinator.utterance import (
     DEFAULT_DELEGATION_HOLD_MAX_S,
     DEFAULT_DELEGATION_SETTLE_S,
@@ -502,6 +503,7 @@ class _ActiveCall:
     sink: RoomTransportSink
     pre_connect_buffer: PreConnectAudioBuffer
     accumulator: UtteranceAccumulator
+    call_id: int = 0
     state: RoomCallState = "connecting"
     voice_conn: LiveVoiceConnection | None = None
     session_handle: RoomSessionHandle | None = None
@@ -526,6 +528,10 @@ class _CallControlAdapter:
         self._call = call
 
     @property
+    def call_id(self) -> int:
+        return self._call.call_id
+
+    @property
     def room_id(self) -> str:
         return self._call.room_id
 
@@ -536,6 +542,10 @@ class _CallControlAdapter:
     @property
     def hermes_session_id(self) -> str | None:
         return self._call.session_handle.hermes_session_id if self._call.session_handle else None
+
+    @property
+    def stored_session_id(self) -> str | None:
+        return self._call.session_handle.stored_session_id if self._call.session_handle else None
 
     @property
     def active_delegation_id(self) -> str | None:
@@ -604,7 +614,7 @@ class _CallControlAdapter:
         await self._coordinator.hangup(self._call.room_id, reason=reason)
 
     async def switch_hermes_session(self, handle: RoomSessionHandle) -> None:
-        self._call.session_handle = handle
+        await self._coordinator._switch_hermes_session(self._call, handle)
 
 
 class VoiceCoordinator:
@@ -636,6 +646,8 @@ class VoiceCoordinator:
 
         self._rooms: dict[str, tuple[RoomTransportSink, str | None]] = {}
         self._active_call: _ActiveCall | None = None
+        self._next_call_id: int = 0
+        self._wake_lock = asyncio.Lock()
         self._unsub_server_requests: list[Callable[[], None]] = []
         self._server_request_hooks_installed = False
 
@@ -677,6 +689,105 @@ class VoiceCoordinator:
             return 0
         return self._active_call.pre_connect_buffer.buffered_bytes
 
+    def _matches_call_session(
+        self,
+        call: _ActiveCall,
+        incoming_session_id: str | None,
+        *,
+        expected_call_id: int | None = None,
+    ) -> bool:
+        """Strictly verify that ``incoming_session_id`` belongs to the currently attached active call."""
+        if call.closed or self._active_call is not call:
+            return False
+        if expected_call_id is not None and call.call_id != expected_call_id:
+            return False
+        handle = call.session_handle
+        if handle is None or not incoming_session_id:
+            return False
+        if incoming_session_id == handle.hermes_session_id:
+            return True
+        if handle.stored_session_id is not None and incoming_session_id == handle.stored_session_id:
+            return True
+        return False
+
+    def get_rooms_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return per-room connection, live state, and Room/Background conversation status."""
+        room_ids: set[str] = set(self._rooms.keys())
+        list_rooms_fn = getattr(self._room_provider, "list_active_rooms", None)
+        if callable(list_rooms_fn):
+            try:
+                for st in list_rooms_fn(include_expired=True):
+                    room_ids.add(st.room_id)
+            except Exception:
+                pass
+        if self._active_call is not None:
+            room_ids.add(self._active_call.room_id)
+
+        summary_fn = getattr(self._room_provider, "get_room_summary", None)
+        snapshot: dict[str, dict[str, Any]] = {}
+        for rid in sorted(room_ids):
+            attached = self._rooms.get(rid)
+            is_live = (
+                self._active_call is not None
+                and not self._active_call.closed
+                and self._active_call.room_id == rid
+            )
+            entry: dict[str, Any] = {
+                "room_id": rid,
+                "connected": attached is not None,
+                "device_id": (
+                    self._active_call.device_id
+                    if is_live and self._active_call is not None
+                    else (attached[1] if attached is not None else None)
+                ),
+                "live": is_live,
+                "state": (
+                    self._active_call.state
+                    if is_live and self._active_call is not None
+                    else "idle"
+                ),
+                "active_session_id": (
+                    self._active_call.session_handle.stored_session_id
+                    or self._active_call.session_handle.hermes_session_id
+                    if is_live
+                    and self._active_call is not None
+                    and self._active_call.session_handle is not None
+                    else None
+                ),
+                "has_active_conversation": is_live,
+                "has_background_conversation": False,
+                "background_expired": False,
+                "other_active_rooms": [],
+            }
+            if callable(summary_fn):
+                try:
+                    summary = summary_fn(rid)
+                    if isinstance(summary, dict):
+                        entry.update(summary)
+                except Exception:
+                    pass
+            snapshot[rid] = entry
+        return snapshot
+
+    async def _broadcast_room_status(self) -> None:
+        if not self._rooms:
+            return
+        snapshot = self.get_rooms_snapshot()
+        active_room_id = self.active_room_id
+        active_state = self.active_state
+        connected_rooms = self.connected_rooms
+        for rid, (sink, _) in list(self._rooms.items()):
+            payload: dict[str, Any] = {
+                "type": "room_status",
+                "room_id": rid,
+                "active_room_id": active_room_id,
+                "active_state": active_state,
+                "connected_rooms": connected_rooms,
+                "conversation": snapshot.get(rid, {}),
+                "rooms": snapshot,
+            }
+            await self._send_json(sink, payload)
+
     def _install_server_request_hooks(self) -> None:
         if self._server_request_hooks_installed:
             return
@@ -684,13 +795,16 @@ class VoiceCoordinator:
 
         async def _handle_request(req: HermesServerRequest) -> dict[str, Any] | None:
             call = self._active_call
-            if call is None or call.closed:
+            if call is None or call.closed or call.session_handle is None:
                 return None
-            if (
-                req.session_id is not None
-                and call.session_handle is not None
-                and req.session_id != call.session_handle.hermes_session_id
-            ):
+            if not self._matches_call_session(call, req.session_id, expected_call_id=call.call_id):
+                logger.debug(
+                    "Isolating late/foreign %s request for session %s (active room=%s session=%s)",
+                    req.method,
+                    req.session_id,
+                    call.room_id,
+                    call.session_handle.hermes_session_id,
+                )
                 return None
             await self._policy.on_server_request(_CallControlAdapter(self, call), req)
             return None
@@ -716,7 +830,16 @@ class VoiceCoordinator:
             if self._active_call is not None and self._active_call.room_id == room_id
             else "idle"
         )
-        await self._send_json(sink, {"type": "state", "state": current_state, "room_id": room_id})
+        await self._send_json(
+            sink,
+            {
+                "type": "state",
+                "state": current_state,
+                "room_id": room_id,
+                "active_room_id": self.active_room_id,
+            },
+        )
+        await self._broadcast_room_status()
 
     async def detach_room(self, room_id: str, sink: RoomTransportSink | None = None) -> None:
         """Detach a room client transport sink and close its live voice connection if active."""
@@ -727,49 +850,63 @@ class VoiceCoordinator:
         if self._active_call is not None and self._active_call.room_id == room_id:
             if sink is None or self._active_call.sink is sink:
                 await self._teardown_call(self._active_call, reason="client_disconnected")
+        await self._broadcast_room_status()
 
     async def wake(self, room_id: str, *, device_id: str | None = None) -> None:
         """Initiate a Live voice connection for ``room_id`` and start pre-connect audio buffering.
 
-        Returns immediately once the room enters ``connecting`` state so the transport loop
-        can feed early PCM16 frames into ``PreConnectAudioBuffer`` while WebRTC negotiates.
+        Enforces a single active Live voice connection at a time: waking another room cleanly
+        closes the previous room's Live voice connection (``reason="switched_room"``) without
+        calling ``session.interrupt`` on any in-flight Hermes turn in that room.
         """
-        room_entry = self._rooms.get(room_id)
-        if room_entry is None:
-            raise VoiceConnectionError(f"Room {room_id!r} is not attached")
-        sink, attached_device_id = room_entry
-        effective_device_id = device_id or attached_device_id or f"{room_id}-device"
+        async with self._wake_lock:
+            room_entry = self._rooms.get(room_id)
+            if room_entry is None:
+                raise VoiceConnectionError(f"Room {room_id!r} is not attached")
+            sink, attached_device_id = room_entry
+            effective_device_id = device_id or attached_device_id or f"{room_id}-device"
 
-        if self._active_call is not None:
-            if self._active_call.room_id == room_id and not self._active_call.closed:
-                # Already connecting or live in this room.
-                return
-            await self._teardown_call(self._active_call, reason="switched_room")
+            if self._active_call is not None:
+                if self._active_call.room_id == room_id and not self._active_call.closed:
+                    # Already connecting or live in this room.
+                    return
+                await self._teardown_call(self._active_call, reason="switched_room")
 
-        accumulator = UtteranceAccumulator(
-            voice_context_max_chars=self._config.voice_context_max_chars,
-            delegation_settle_s=self._delegation_settle_s,
-            delegation_hold_max_s=self._delegation_hold_max_s,
-            aside_settle_s=self._aside_settle_s,
-        )
-        pre_connect_buffer = PreConnectAudioBuffer(
-            max_duration_s=self._preconnect_max_duration_s
-        )
-        call = _ActiveCall(
-            room_id=room_id,
-            device_id=effective_device_id,
-            sink=sink,
-            pre_connect_buffer=pre_connect_buffer,
-            accumulator=accumulator,
-            state="connecting",
-        )
-        self._active_call = call
-        await self._send_json(sink, {"type": "state", "state": "connecting", "room_id": room_id})
+            accumulator = UtteranceAccumulator(
+                voice_context_max_chars=self._config.voice_context_max_chars,
+                delegation_settle_s=self._delegation_settle_s,
+                delegation_hold_max_s=self._delegation_hold_max_s,
+                aside_settle_s=self._aside_settle_s,
+            )
+            pre_connect_buffer = PreConnectAudioBuffer(
+                max_duration_s=self._preconnect_max_duration_s
+            )
+            self._next_call_id += 1
+            call = _ActiveCall(
+                room_id=room_id,
+                device_id=effective_device_id,
+                sink=sink,
+                pre_connect_buffer=pre_connect_buffer,
+                accumulator=accumulator,
+                call_id=self._next_call_id,
+                state="connecting",
+            )
+            self._active_call = call
+            await self._send_json(
+                sink,
+                {
+                    "type": "state",
+                    "state": "connecting",
+                    "room_id": room_id,
+                    "active_room_id": room_id,
+                },
+            )
+            await self._broadcast_room_status()
 
-        call.connect_task = asyncio.create_task(
-            self._connect_call(call),
-            name=f"voice-connect-{room_id}",
-        )
+            call.connect_task = asyncio.create_task(
+                self._connect_call(call),
+                name=f"voice-connect-{room_id}",
+            )
 
     def push_room_audio(self, room_id: str, pcm_bytes: bytes) -> int:
         """Route inbound 24 kHz mono PCM16 audio from a room client.
@@ -867,6 +1004,7 @@ class VoiceCoordinator:
             call.voice_conn = voice_conn
 
             await self._set_state(call, "listening")
+            await self._broadcast_room_status()
             await self._policy.on_connection_opened(_CallControlAdapter(self, call))
 
             call.voice_event_task = asyncio.create_task(
@@ -1009,6 +1147,9 @@ class VoiceCoordinator:
             if consumed:
                 call.accumulator.set_active_delegation(call.active_delegation_id)
                 return
+            routed = await self._maybe_handle_room_routing(call, settled)
+            if routed:
+                return
             await self._start_delegation(call, settled)
             return
 
@@ -1035,8 +1176,253 @@ class VoiceCoordinator:
             parts.append(f"Device: {call.device_id}")
         return " | ".join(parts)
 
+    def _format_session_switch_commentary(
+        self,
+        handle: RoomSessionHandle,
+        *,
+        action: Literal["handoff", "return_background"],
+        source_room: str | None = None,
+    ) -> str:
+        """Build a concise context note for GPT-Live after switching Hermes Room conversations."""
+        location = (
+            f"room {handle.room_id} (device {handle.device_id})"
+            if handle.device_id
+            else f"room {handle.room_id}"
+        )
+        if action == "handoff" and source_room:
+            header = (
+                f"Context update: Handoff completed from {source_room} to {location}. "
+                f"You are now continuing the Room conversation originally started in {source_room}, "
+                f"with active room context set to {location}."
+            )
+        else:
+            header = (
+                f"Context update: Returned to the previous Background conversation in {location}."
+            )
+
+        if not handle.voice_history:
+            return header
+
+        recent_snippets: list[str] = []
+        for item in handle.voice_history[-4:]:
+            role = item.get("role")
+            content = item.get("content")
+            if role not in ("user", "assistant") or not isinstance(content, list):
+                continue
+            parts = [
+                str(c.get("text", "")).strip()
+                for c in content
+                if isinstance(c, dict) and isinstance(c.get("text"), str) and c.get("text", "").strip()
+            ]
+            if parts:
+                label = "User" if role == "user" else "Assistant"
+                recent_snippets.append(f"{label}: {' '.join(parts)}")
+        if not recent_snippets:
+            return header
+        summary = " | ".join(recent_snippets)
+        if len(summary) > 360:
+            summary = summary[-360:]
+        return f"{header} Recent context: {summary}"
+
+    async def _switch_hermes_session(
+        self,
+        call: _ActiveCall,
+        handle: RoomSessionHandle,
+        *,
+        context_note: str | None = None,
+    ) -> None:
+        """Attach ``handle`` to ``call`` without interrupting the displaced Hermes thread."""
+        if call.closed or self._active_call is not call:
+            return
+
+        prev_session_id = (
+            call.session_handle.hermes_session_id if call.session_handle is not None else None
+        )
+        call.speech_generation += 1
+        call.assistant_streaming_started = False
+
+        # Stop listening to the previous thread's stream WITHOUT calling session.interrupt so
+        # any in-flight Hermes work in the displaced thread completes safely in its own thread.
+        if call.hermes_turn_task is not None and not call.hermes_turn_task.done():
+            call.hermes_turn_task.cancel()
+            try:
+                await call.hermes_turn_task
+            except asyncio.CancelledError:
+                pass
+            call.hermes_turn_task = None
+
+        call.active_delegation_id = None
+        call.active_execution_generation = None
+        call.interrupted_next_prompt = False
+        # Clear local voice_context transcript buffer so displaced-thread utterances never leak.
+        call.accumulator.reset()
+
+        call.session_handle = handle
+        if handle.device_id:
+            call.device_id = handle.device_id
+
+        on_switched = getattr(self._policy, "on_session_switched", None)
+        if callable(on_switched):
+            result = on_switched(_CallControlAdapter(self, call), prev_session_id)
+            if asyncio.iscoroutine(result):
+                await result
+
+        note = context_note or handle.extra_voice_context
+        if note:
+            self._send_voice_text(
+                call,
+                note,
+                channel="commentary",
+                delegation_id=None,
+            )
+
+        await self._broadcast_room_status()
+
+    async def _maybe_handle_room_routing(
+        self,
+        call: _ActiveCall,
+        settled: SettledDelegation,
+    ) -> bool:
+        """Pre-submit natural-language Handoff / Background return check (zero latency on single-room turns)."""
+        has_candidates_fn = getattr(self._room_provider, "has_routing_candidates", None)
+        if not callable(has_candidates_fn) or not has_candidates_fn(call.room_id):
+            return False
+
+        other_active_fn = getattr(self._room_provider, "other_active_room_ids", None)
+        is_bg_active_fn = getattr(self._room_provider, "is_background_active", None)
+        has_expired_bg_fn = getattr(self._room_provider, "has_expired_background", None)
+        handoff_fn = getattr(self._room_provider, "handoff", None)
+        return_bg_fn = getattr(self._room_provider, "return_to_background", None)
+
+        other_active = list(other_active_fn(call.room_id)) if callable(other_active_fn) else []
+        has_background = bool(is_bg_active_fn(call.room_id)) if callable(is_bg_active_fn) else False
+        background_expired = (
+            bool(has_expired_bg_fn(call.room_id)) if callable(has_expired_bg_fn) else False
+        )
+
+        decision = await classify_room_routing_intent(
+            self._hermes,
+            utterance=settled.prompt,
+            current_room_id=call.room_id,
+            other_active_rooms=other_active,
+            has_background=has_background,
+            background_expired=background_expired,
+        )
+
+        if call.closed or self._active_call is not call:
+            return True
+
+        if decision.action == "none":
+            return False
+
+        if decision.action == "handoff" and decision.source_room and callable(handoff_fn):
+            new_handle = await handoff_fn(
+                self._hermes,
+                source_room_id=decision.source_room,
+                dest_room_id=call.room_id,
+                dest_device_id=call.device_id,
+            )
+            if call.closed or self._active_call is not call:
+                return True
+
+            if new_handle is None:
+                call.accumulator.clear_active_delegation()
+                self._send_voice_text(
+                    call,
+                    f"There isn't an active conversation in {decision.source_room} to continue right now.",
+                    channel="speakable",
+                    delegation_id=None,
+                )
+                await self._broadcast_room_status()
+                return True
+
+            commentary = self._format_session_switch_commentary(
+                new_handle,
+                action="handoff",
+                source_room=decision.source_room,
+            )
+            await self._switch_hermes_session(call, new_handle, context_note=commentary)
+
+            if decision.follow_up_prompt:
+                follow_up_context = call.accumulator.build_voice_context(
+                    room_header=self._build_room_header(call)
+                )
+                follow_up_settled = SettledDelegation(
+                    delegation_id=settled.delegation_id,
+                    utterance_id=settled.utterance_id,
+                    prompt=decision.follow_up_prompt,
+                    voice_context=follow_up_context,
+                    fragments=settled.fragments,
+                    held_s=settled.held_s,
+                )
+                await self._start_delegation(call, follow_up_settled)
+            else:
+                self._send_voice_text(
+                    call,
+                    f"Okay, I've moved the {decision.source_room} conversation here to {call.room_id}.",
+                    channel="speakable",
+                    delegation_id=None,
+                )
+            return True
+
+        if decision.action == "return_background" and callable(return_bg_fn):
+            restored_handle, status = await return_bg_fn(
+                self._hermes,
+                room_id=call.room_id,
+                device_id=call.device_id,
+            )
+            if call.closed or self._active_call is not call:
+                return True
+
+            if status == "restored" and restored_handle is not None:
+                commentary = self._format_session_switch_commentary(
+                    restored_handle,
+                    action="return_background",
+                )
+                await self._switch_hermes_session(call, restored_handle, context_note=commentary)
+
+                if decision.follow_up_prompt:
+                    follow_up_context = call.accumulator.build_voice_context(
+                        room_header=self._build_room_header(call)
+                    )
+                    follow_up_settled = SettledDelegation(
+                        delegation_id=settled.delegation_id,
+                        utterance_id=settled.utterance_id,
+                        prompt=decision.follow_up_prompt,
+                        voice_context=follow_up_context,
+                        fragments=settled.fragments,
+                        held_s=settled.held_s,
+                    )
+                    await self._start_delegation(call, follow_up_settled)
+                else:
+                    self._send_voice_text(
+                        call,
+                        f"Okay, we're back on your previous {call.room_id} conversation.",
+                        channel="speakable",
+                        delegation_id=None,
+                    )
+                return True
+
+            call.accumulator.clear_active_delegation()
+            notice = (
+                "Your previous conversation in this room has expired and is no longer available "
+                "to return to, so we'll stay on the current conversation."
+                if status == "expired"
+                else "There isn't a previous background conversation in this room to return to."
+            )
+            self._send_voice_text(
+                call,
+                notice,
+                channel="speakable",
+                delegation_id=None,
+            )
+            await self._broadcast_room_status()
+            return True
+
+        return False
+
     async def _start_delegation(self, call: _ActiveCall, settled: SettledDelegation) -> None:
-        if call.session_handle is None or call.closed:
+        if call.session_handle is None or call.closed or self._active_call is not call:
             return
 
         # Cancel any prior turn stream cleanly before starting the new turn.
@@ -1052,6 +1438,7 @@ class VoiceCoordinator:
         turn_seq = call.active_turn_seq
         turn_speech_gen = call.speech_generation
         call.active_delegation_id = settled.delegation_id
+        call.accumulator.set_active_delegation(settled.delegation_id)
         call.assistant_streaming_started = False
 
         was_interrupted = call.interrupted_next_prompt
@@ -1068,6 +1455,7 @@ class VoiceCoordinator:
             self._run_hermes_delegation(
                 call,
                 session_id=session_id,
+                expected_call_id=call.call_id,
                 settled=settled,
                 turn_seq=turn_seq,
                 turn_speech_gen=turn_speech_gen,
@@ -1077,7 +1465,12 @@ class VoiceCoordinator:
             name=f"hermes-turn-{call.room_id}-{turn_seq}",
         )
         await submitted_event.wait()
-        if not call.closed and call.active_turn_seq == turn_seq and call.state != "speaking":
+        if (
+            not call.closed
+            and self._active_call is call
+            and call.active_turn_seq == turn_seq
+            and call.state != "speaking"
+        ):
             await self._set_state(call, "thinking")
 
     async def _run_hermes_delegation(
@@ -1085,6 +1478,7 @@ class VoiceCoordinator:
         call: _ActiveCall,
         *,
         session_id: str,
+        expected_call_id: int,
         settled: SettledDelegation,
         turn_seq: int,
         turn_speech_gen: int,
@@ -1106,19 +1500,42 @@ class VoiceCoordinator:
                     interrupted=interrupted,
                     metadata={"room_id": call.room_id, "device_id": call.device_id},
                 )
+                if not self._matches_call_session(
+                    call, session_id, expected_call_id=expected_call_id
+                ):
+                    return
                 exec_gen = submit_resp.get("execution_generation")
                 if isinstance(exec_gen, int):
                     call.active_execution_generation = exec_gen
                 submitted_event.set()
 
                 while not call.closed:
-                    if call.speech_generation != turn_speech_gen or call.active_turn_seq != turn_seq:
+                    if (
+                        call.speech_generation != turn_speech_gen
+                        or call.active_turn_seq != turn_seq
+                        or not self._matches_call_session(
+                            call, session_id, expected_call_id=expected_call_id
+                        )
+                    ):
                         return
 
                     ev = await event_queue.get()
 
-                    if call.speech_generation != turn_speech_gen or call.active_turn_seq != turn_seq:
+                    if (
+                        call.speech_generation != turn_speech_gen
+                        or call.active_turn_seq != turn_seq
+                        or not self._matches_call_session(
+                            call, session_id, expected_call_id=expected_call_id
+                        )
+                    ):
                         return
+
+                    # Strict per-event session isolation: never process or speak events belonging
+                    # to a disconnected room or displaced/handed-off Hermes thread.
+                    if not self._matches_call_session(
+                        call, ev.session_id, expected_call_id=expected_call_id
+                    ):
+                        continue
 
                     await self._policy.on_hermes_event(ctrl, ev)
 
@@ -1282,7 +1699,12 @@ class VoiceCoordinator:
         delegation_id: str | None = None,
         generation: int | None = None,
     ) -> bool:
-        if call.closed or call.voice_conn is None or not call.voice_conn.is_connected:
+        if (
+            call.closed
+            or self._active_call is not call
+            or call.voice_conn is None
+            or not call.voice_conn.is_connected
+        ):
             return False
         if generation is not None and generation != call.speech_generation:
             return False
@@ -1303,7 +1725,12 @@ class VoiceCoordinator:
         call.state = new_state
         await self._send_json(
             call.sink,
-            {"type": "state", "state": new_state, "room_id": call.room_id},
+            {
+                "type": "state",
+                "state": new_state,
+                "room_id": call.room_id,
+                "active_room_id": self.active_room_id,
+            },
         )
 
     async def _send_json(self, sink: RoomTransportSink, payload: dict[str, Any]) -> None:
@@ -1372,5 +1799,11 @@ class VoiceCoordinator:
         await self._send_json(call.sink, {"type": "session_ended", "reason": reason})
         await self._send_json(
             call.sink,
-            {"type": "state", "state": "idle", "room_id": call.room_id},
+            {
+                "type": "state",
+                "state": "idle",
+                "room_id": call.room_id,
+                "active_room_id": self.active_room_id,
+            },
         )
+        await self._broadcast_room_status()
