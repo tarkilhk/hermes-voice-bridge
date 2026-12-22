@@ -125,8 +125,16 @@ class LiveVoiceConnection(ABC):
     @abstractmethod
     def push_input_audio(self, pcm_bytes: bytes, *, pad_tail: bool = False) -> int: ...
 
+    def send_audio(self, pcm_bytes: bytes, *, pad_tail: bool = False) -> int:
+        """Alias for ``push_input_audio`` for transport/coordinator ergonomics."""
+        return self.push_input_audio(pcm_bytes, pad_tail=pad_tail)
+
     @abstractmethod
     def clear_input_audio(self) -> None: ...
+
+    def clear_output_audio(self) -> None:
+        """Immediately discard any buffered downlink audio waiting to be delivered."""
+        return None
 
     @abstractmethod
     def send_speakable(
@@ -255,6 +263,9 @@ class GptLiveConnection(LiveVoiceConnection):
     def clear_input_audio(self) -> None:
         self._outbound_track.clear()
 
+    def clear_output_audio(self) -> None:
+        _drain_queue(self._output_audio_queue)
+
     def _send_wire_event(self, event: dict[str, Any]) -> None:
         if self._closed or self._channel.readyState != "open":
             raise VoiceConnectionError("Cannot send frameless_bidi frame: oai-events is not open")
@@ -337,7 +348,7 @@ class GptLiveEngine(VoiceEngine):
         *,
         rtc_configuration: RTCConfiguration | None = None,
         connect_timeout_s: float = 15.0,
-        max_input_audio_frames: int = 250,
+        max_input_audio_frames: int = 600,
         max_output_audio_frames: int = 250,
     ) -> None:
         self._hermes = hermes_client

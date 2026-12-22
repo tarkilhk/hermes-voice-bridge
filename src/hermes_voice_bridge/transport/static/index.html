@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hermes Voice Bridge — Room Audio Simulator</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div>
+          <h1>Hermes Voice Bridge</h1>
+          <p class="subtitle">Temporary room audio simulator (bridge-owned Live voice connection)</p>
+        </div>
+        <div class="badges">
+          <span id="ws-status" class="badge badge-muted">WS: disconnected</span>
+          <span id="call-state" class="badge badge-idle" data-state="idle">idle</span>
+        </div>
+      </header>
+
+      <section class="card room-bar" aria-label="Room and device selector">
+        <div class="field">
+          <label for="room-select">Room</label>
+          <select id="room-select">
+            <option value="kitchen">Kitchen</option>
+            <option value="office">Office</option>
+            <option value="living-room">Living Room</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="device-input">Device ID</label>
+          <input id="device-input" type="text" value="kitchen-browser-1" autocomplete="off" />
+        </div>
+        <div class="field field-actions">
+          <button id="connect-btn" type="button" class="btn btn-secondary">Connect Room</button>
+        </div>
+      </section>
+
+      <section id="alert-banner" class="alert hidden" role="alert" aria-live="assertive">
+        <strong id="alert-code"></strong>
+        <span id="alert-message"></span>
+        <button id="alert-dismiss" type="button" class="alert-close" aria-label="Dismiss alert">&times;</button>
+      </section>
+
+      <section class="card controls-card" aria-label="Voice controls">
+        <div class="indicator-row">
+          <span id="listen-dot" class="listen-dot" aria-hidden="true"></span>
+          <span id="status-hint" class="status-hint">Ready. Press Wake and speak immediately in one breath.</span>
+        </div>
+        <div class="button-row">
+          <button id="wake-btn" type="button" class="btn btn-primary" disabled>Wake &amp; Speak</button>
+          <button id="barge-in-btn" type="button" class="btn btn-warn" disabled>Barge In</button>
+          <button id="hangup-btn" type="button" class="btn btn-danger" disabled>Hang Up</button>
+        </div>
+        <p class="privacy-note">
+          No ambient audio is transmitted before wake. Zero audio is recorded or saved locally.
+        </p>
+      </section>
+
+      <section class="card transcript-card" aria-label="Live transcript">
+        <div class="transcript-header">
+          <h2>Live Transcript</h2>
+          <button id="clear-log-btn" type="button" class="btn btn-ghost">Clear</button>
+        </div>
+        <ol id="transcript-log" class="transcript-log" aria-live="polite"></ol>
+      </section>
+    </main>
+
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

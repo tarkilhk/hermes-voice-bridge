@@ -1,0 +1,193 @@
+"""Headless Hermes Voice Bridge HTTP/WebSocket server entrypoint."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+from dataclasses import replace
+from typing import Any
+
+from aiohttp import web
+
+from hermes_voice_bridge.config import BridgeConfig
+from hermes_voice_bridge.coordinator.session import (
+    ResiliencePolicy,
+    RoomSessionProvider,
+    VoiceCoordinator,
+)
+from hermes_voice_bridge.coordinator.utterance import (
+    DEFAULT_DELEGATION_HOLD_MAX_S,
+    DEFAULT_DELEGATION_SETTLE_S,
+)
+from hermes_voice_bridge.hermes.client import HermesClient
+from hermes_voice_bridge.transport.room_ws import create_room_app
+from hermes_voice_bridge.voice.engine import GptLiveEngine, VoiceEngine
+
+logger = logging.getLogger(__name__)
+
+
+class BridgeServer:
+    """Lifecycle wrapper running ``VoiceCoordinator`` behind the aiohttp room transport."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        hermes_client: HermesClient | None = None,
+        voice_engine: VoiceEngine | None = None,
+        room_provider: RoomSessionProvider | None = None,
+        resilience_policy: ResiliencePolicy | None = None,
+        delegation_settle_s: float = DEFAULT_DELEGATION_SETTLE_S,
+        delegation_hold_max_s: float = DEFAULT_DELEGATION_HOLD_MAX_S,
+        aside_settle_s: float | None = None,
+    ) -> None:
+        self._config = config
+        self._host = config.bridge_host if host is None else host
+        self._bind_port = config.bridge_port if port is None else port
+
+        self._owns_hermes = hermes_client is None
+        self._hermes = hermes_client or HermesClient(config)
+        self._voice_engine: VoiceEngine = voice_engine or GptLiveEngine(self._hermes, config)
+        self._coordinator = VoiceCoordinator(
+            config,
+            self._hermes,
+            self._voice_engine,
+            room_provider=room_provider,
+            resilience_policy=resilience_policy,
+            delegation_settle_s=delegation_settle_s,
+            delegation_hold_max_s=delegation_hold_max_s,
+            aside_settle_s=aside_settle_s,
+        )
+        self._app = create_room_app(self._coordinator)
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+        self.port: int = self._bind_port
+
+    @property
+    def config(self) -> BridgeConfig:
+        return self._config
+
+    @property
+    def hermes(self) -> HermesClient:
+        return self._hermes
+
+    @property
+    def coordinator(self) -> VoiceCoordinator:
+        return self._coordinator
+
+    @property
+    def app(self) -> web.Application:
+        return self._app
+
+    @property
+    def base_url(self) -> str:
+        display_host = "127.0.0.1" if self._host in ("0.0.0.0", "::") else self._host
+        return f"http://{display_host}:{self.port}"
+
+    def ws_url(self, room_id: str, *, device_id: str | None = None) -> str:
+        ws_base = self.base_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
+        if device_id:
+            return f"{ws_base}/ws/room/{room_id}?device_id={device_id}"
+        return f"{ws_base}/ws/room/{room_id}"
+
+    async def __aenter__(self) -> BridgeServer:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def start(self) -> None:
+        """Start listening on ``host:port``."""
+        self._runner = web.AppRunner(self._app)
+        await self._runner.setup()
+        self._site = web.TCPSite(self._runner, self._host, self._bind_port)
+        await self._site.start()
+        server = self._site._server
+        if server is not None and server.sockets:  # type: ignore[union-attr]
+            self.port = int(server.sockets[0].getsockname()[1])  # type: ignore[union-attr]
+        logger.info("Hermes Voice Bridge listening on http://%s:%d", self._host, self.port)
+
+    async def close(self) -> None:
+        """Gracefully close active calls, Hermes client, and HTTP/WS transport."""
+        await self._coordinator.close()
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+        if self._owns_hermes:
+            await self._hermes.close()
+
+
+async def serve_forever(config: BridgeConfig) -> None:
+    """Run the headless bridge server until interrupted by SIGINT or SIGTERM."""
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    async with BridgeServer(config):
+        await stop_event.wait()
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hermes-voice-bridge",
+        description="Run the headless Hermes Voice Bridge server.",
+    )
+    parser.add_argument("--host", help="Override BRIDGE_HOST")
+    parser.add_argument("--port", type=int, help="Override BRIDGE_PORT")
+    parser.add_argument("--hermes-url", help="Override HERMES_BASE_URL")
+    parser.add_argument("--token", help="Override HERMES_SESSION_TOKEN")
+    parser.add_argument("--profile", help="Override HERMES_PROFILE")
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (default: INFO)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+    config = BridgeConfig.from_env()
+    updates: dict[str, Any] = {}
+    if args.host:
+        updates["bridge_host"] = args.host
+    if args.port is not None:
+        updates["bridge_port"] = args.port
+    if args.hermes_url:
+        updates["hermes_base_url"] = args.hermes_url
+    if args.token is not None:
+        updates["hermes_session_token"] = args.token
+    if args.profile is not None:
+        updates["hermes_profile"] = args.profile
+    if updates:
+        config = replace(config, **updates)
+
+    try:
+        asyncio.run(serve_forever(config))
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

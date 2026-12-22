@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+hermes-voice-bridge = "hermes_voice_bridge.app:main"
 hermes-voice-probe = "hermes_voice_bridge.probe:main"
 
 [dependency-groups]

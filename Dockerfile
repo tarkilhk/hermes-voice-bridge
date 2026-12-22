@@ -27,4 +27,4 @@ USER bridge
 
 EXPOSE 8765
 
-CMD ["hermes-voice-probe"]
+CMD ["hermes-voice-bridge"]
