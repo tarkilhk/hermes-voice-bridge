@@ -163,7 +163,8 @@
     feedState: "connecting",
     devices: [],
     discoveredDevices: [],
-    splitPanel: null, // null | "device" | "unpaired" | "timeouts" | "diagnostics"
+    splitPanel: null, // null | "device" | "options"
+    optionsTab: "unpaired", // "unpaired" | "timeouts" | "diagnostics"
     selectedDeviceId: null,
     lastTriggerEl: null,
     drawerDirty: { room: false, volume: false, sensitivity: false },
@@ -191,7 +192,8 @@
 
     consoleShell: document.getElementById("console-shell"),
     consoleChassis: document.querySelector(".console-chassis"),
-    themeToggle: document.getElementById("theme-toggle"),
+    optionsBtn: document.getElementById("options-btn"),
+    optionsBadge: document.getElementById("options-badge"),
     signoutBtn: document.getElementById("signout-btn"),
     liveStatus: document.getElementById("live-status"),
     liveStatusText: document.getElementById("live-status-text"),
@@ -217,9 +219,16 @@
     closeInspectorBtn: document.getElementById("close-inspector-btn"),
 
     panelDevice: document.getElementById("panel-device"),
-    panelUnpaired: document.getElementById("panel-unpaired"),
-    panelTimeouts: document.getElementById("panel-timeouts"),
-    panelDiagnostics: document.getElementById("panel-diagnostics"),
+    panelOptions: document.getElementById("panel-options"),
+    themeLightBtn: document.getElementById("theme-light-btn"),
+    themeDarkBtn: document.getElementById("theme-dark-btn"),
+    tabUnpaired: document.getElementById("tab-unpaired"),
+    tabUnpairedCount: document.getElementById("tab-unpaired-count"),
+    tabTimeouts: document.getElementById("tab-timeouts"),
+    tabDiagnostics: document.getElementById("tab-diagnostics"),
+    optUnpaired: document.getElementById("opt-unpaired"),
+    optTimeouts: document.getElementById("opt-timeouts"),
+    optDiagnostics: document.getElementById("opt-diagnostics"),
 
     drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
@@ -252,15 +261,6 @@
     timeoutsFeedback: document.getElementById("timeouts-feedback"),
 
     diagnosticsFeedback: document.getElementById("diagnostics-feedback"),
-
-    dockUnpaired: document.getElementById("dock-unpaired"),
-    dockUnpairedVal: document.getElementById("dock-unpaired-val"),
-    dockUnpairedSub: document.getElementById("dock-unpaired-sub"),
-    dockTimeouts: document.getElementById("dock-timeouts"),
-    dockTimeoutsVal: document.getElementById("dock-timeouts-val"),
-    dockDiagnostics: document.getElementById("dock-diagnostics"),
-    dockDiagVal: document.getElementById("dock-diag-val"),
-    dockDiagSub: document.getElementById("dock-diag-sub"),
   };
 
   function getPreferredTheme() {
@@ -277,9 +277,9 @@
 
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
-    const label = theme === "dark" ? "Light theme" : "Dark theme";
-    els.themeToggle.textContent = label;
-    els.authThemeToggle.textContent = label;
+    els.authThemeToggle.textContent = theme === "dark" ? "Light theme" : "Dark theme";
+    els.themeLightBtn.setAttribute("aria-pressed", theme === "light" ? "true" : "false");
+    els.themeDarkBtn.setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
@@ -337,11 +337,10 @@
     els.discoveredEmpty.classList.remove("hidden");
     els.stripCloudSummary.textContent = "NONE CONNECTED";
     els.stripCloudSummary.className = "legend house-cloud-val";
-    els.dockUnpairedVal.textContent = "None on local network";
-    els.dockUnpairedSub.textContent = "Discover or register a simulated speaker";
-    els.dockDiagVal.textContent = "Not checked";
-    els.dockDiagVal.className = "";
-    els.dockDiagSub.textContent = "Hermes Gateway · GPT-Live Voice";
+    els.optionsBadge.textContent = "";
+    els.optionsBadge.classList.add("hidden");
+    els.tabUnpairedCount.textContent = "0";
+    els.tabUnpairedCount.classList.add("hidden");
     hideAlert(els.globalFeedback);
     hideAlert(els.diagnosticsFeedback);
     hideAlert(els.discoveredFeedback);
@@ -581,42 +580,43 @@
     }
   }
 
-  function syncDockHighlights() {
-    for (const btn of [els.dockUnpaired, els.dockTimeouts, els.dockDiagnostics]) {
-      const active = state.splitPanel === btn.dataset.dockPanel;
-      btn.classList.toggle("dock-active", active);
-      btn.setAttribute("aria-expanded", active ? "true" : "false");
+  function syncOptionsTrigger() {
+    const isOptionsOpen = state.splitPanel === "options";
+    els.optionsBtn.classList.toggle("btn-rail-active", isOptionsOpen);
+    els.optionsBtn.setAttribute("aria-expanded", isOptionsOpen ? "true" : "false");
+  }
+
+  function selectOptionsTab(tabName) {
+    state.optionsTab = tabName;
+    const tabs = [
+      ["unpaired", els.tabUnpaired, els.optUnpaired],
+      ["timeouts", els.tabTimeouts, els.optTimeouts],
+      ["diagnostics", els.tabDiagnostics, els.optDiagnostics],
+    ];
+    for (const [key, tabEl, panelEl] of tabs) {
+      const active = key === tabName;
+      tabEl.setAttribute("aria-selected", active ? "true" : "false");
+      panelEl.classList.toggle("hidden", !active);
     }
   }
 
-  function showInspectorPanel(panelName, { moveFocus = true } = {}) {
+  function showInspectorPanel(panelName, { optionsTab = null, moveFocus = true } = {}) {
     state.splitPanel = panelName;
     els.workbenchMain.classList.add("split-open");
     els.inspector.classList.remove("hidden");
 
     els.panelDevice.classList.toggle("hidden", panelName !== "device");
-    els.panelUnpaired.classList.toggle("hidden", panelName !== "unpaired");
-    els.panelTimeouts.classList.toggle("hidden", panelName !== "timeouts");
-    els.panelDiagnostics.classList.toggle("hidden", panelName !== "diagnostics");
+    els.panelOptions.classList.toggle("hidden", panelName !== "options");
 
-    if (panelName === "unpaired") {
-      els.inspectorEyebrow.textContent = "LOCAL DISCOVERY";
-      els.inspectorHeading.textContent = "Unpaired speakers";
+    if (panelName === "options") {
+      els.inspectorEyebrow.textContent = "CONSOLE OPTIONS";
+      els.inspectorHeading.textContent = "Options";
       els.inspectorSubtitle.textContent = "";
       els.inspectorSubtitle.classList.add("hidden");
-    } else if (panelName === "timeouts") {
-      els.inspectorEyebrow.textContent = "BRIDGE SETTINGS";
-      els.inspectorHeading.textContent = "Independent timeouts";
-      els.inspectorSubtitle.textContent = "";
-      els.inspectorSubtitle.classList.add("hidden");
-    } else if (panelName === "diagnostics") {
-      els.inspectorEyebrow.textContent = "CONNECTION CHECK";
-      els.inspectorHeading.textContent = "Bridge connections";
-      els.inspectorSubtitle.textContent = "";
-      els.inspectorSubtitle.classList.add("hidden");
+      selectOptionsTab(optionsTab || state.optionsTab || "unpaired");
     }
 
-    syncDockHighlights();
+    syncOptionsTrigger();
     renderRooms();
     if (moveFocus) els.inspectorHeading.focus();
   }
@@ -687,7 +687,7 @@
     state.drawerDirty = { room: false, volume: false, sensitivity: false };
     els.workbenchMain.classList.remove("split-open");
     els.inspector.classList.add("hidden");
-    syncDockHighlights();
+    syncOptionsTrigger();
     renderRooms();
 
     if (restoreFocus) {
@@ -752,16 +752,16 @@
     const items = state.discoveredDevices;
     els.discoveredEmpty.classList.toggle("hidden", items.length > 0);
 
-    if (items.length === 0) {
-      els.dockUnpairedVal.textContent = "None on local network";
-      els.dockUnpairedSub.textContent = "Discover or register a simulated speaker";
-    } else if (items.length === 1) {
-      const first = items[0];
-      els.dockUnpairedVal.textContent = `1 discovered · ${first.display_name || first.device_id}`;
-      els.dockUnpairedSub.textContent = `${first.device_id} · Ready to pair`;
+    if (items.length > 0) {
+      els.optionsBadge.textContent = String(items.length);
+      els.optionsBadge.classList.remove("hidden");
+      els.tabUnpairedCount.textContent = String(items.length);
+      els.tabUnpairedCount.classList.remove("hidden");
     } else {
-      els.dockUnpairedVal.textContent = `${items.length} speakers discovered`;
-      els.dockUnpairedSub.textContent = "Assign each speaker to a room";
+      els.optionsBadge.textContent = "";
+      els.optionsBadge.classList.add("hidden");
+      els.tabUnpairedCount.textContent = "0";
+      els.tabUnpairedCount.classList.add("hidden");
     }
 
     const existingMap = new Map();
@@ -822,13 +822,6 @@
         strip.className = `eq-metric-val mono ${svc.ok ? "tone-voice" : "tone-fault"}`;
       }
       if (summary) summary.textContent = svc.summary || (svc.ok ? "Healthy" : "Unavailable");
-      latParts.push(`${key === "hermes" ? "Hermes" : "Live"} ${svc.ok ? (latencyText || "ok") : "fault"}`);
-    }
-
-    els.dockDiagVal.textContent = allOk ? "All systems ready" : "Attention needed";
-    els.dockDiagVal.className = allOk ? "tone-voice" : "tone-fault";
-    if (latParts.length > 0) {
-      els.dockDiagSub.textContent = latParts.join(" · ");
     }
   }
 
@@ -853,8 +846,6 @@
       els.inactivityTimeoutInput.value = String(timeouts.room_inactivity_timeout_s);
       els.inactivityMinutesReadout.textContent = formatDurationCompact(timeouts.room_inactivity_timeout_s);
     }
-    els.dockTimeoutsVal.textContent =
-      `${timeouts.silence_timeout_s} s / ${formatDurationCompact(timeouts.room_inactivity_timeout_s)}`;
     syncPresetHighlights();
   }
 
@@ -926,8 +917,6 @@
             strip.className = "eq-metric-val mono tone-fault";
           }
         }
-        els.dockDiagVal.textContent = "Check failed";
-        els.dockDiagVal.className = "tone-fault";
       }
     } finally {
       els.checkConnectionsBtn.disabled = false;
@@ -1022,8 +1011,25 @@
   }
 
   // Event Listeners
-  els.themeToggle.addEventListener("click", toggleTheme);
   els.authThemeToggle.addEventListener("click", toggleTheme);
+  els.themeLightBtn.addEventListener("click", () => applyTheme("light"));
+  els.themeDarkBtn.addEventListener("click", () => applyTheme("dark"));
+
+  els.optionsBtn.addEventListener("click", () => {
+    if (state.splitPanel === "options") {
+      closeInspector(true);
+    } else {
+      state.selectedDeviceId = null;
+      state.lastTriggerEl = els.optionsBtn;
+      showInspectorPanel("options", { moveFocus: true });
+    }
+  });
+
+  for (const tabBtn of [els.tabUnpaired, els.tabTimeouts, els.tabDiagnostics]) {
+    tabBtn.addEventListener("click", () => {
+      selectOptionsTab(tabBtn.dataset.optionsTab);
+    });
+  }
 
   els.toggleTokenVis.addEventListener("click", () => {
     const showing = els.tokenInput.type === "text";
@@ -1071,13 +1077,18 @@
     setAuthenticated(false, true);
   });
 
-  els.checkConnectionsBtn.addEventListener("click", runDiagnostics);
+  els.checkConnectionsBtn.addEventListener("click", () => {
+    state.selectedDeviceId = null;
+    state.lastTriggerEl = els.checkConnectionsBtn;
+    showInspectorPanel("options", { optionsTab: "diagnostics", moveFocus: false });
+    runDiagnostics();
+  });
   els.panelCheckConnectionsBtn.addEventListener("click", runDiagnostics);
   els.refreshAllBtn.addEventListener("click", loadOverview);
 
   els.emptySimTrigger.addEventListener("click", () => {
     state.lastTriggerEl = els.emptySimTrigger;
-    showInspectorPanel("unpaired", { moveFocus: false });
+    showInspectorPanel("options", { optionsTab: "unpaired", moveFocus: false });
     els.simDetails.open = true;
     els.simDeviceId.focus();
   });
@@ -1095,20 +1106,6 @@
       openDeviceInspector(row.dataset.deviceId, rowBtn || row);
     }
   });
-
-  // Bottom dock buttons toggle flush right split panels
-  for (const dockBtn of [els.dockUnpaired, els.dockTimeouts, els.dockDiagnostics]) {
-    dockBtn.addEventListener("click", () => {
-      const targetPanel = dockBtn.dataset.dockPanel;
-      if (state.splitPanel === targetPanel) {
-        closeInspector(true);
-      } else {
-        state.selectedDeviceId = null;
-        state.lastTriggerEl = dockBtn;
-        showInspectorPanel(targetPanel, { moveFocus: true });
-      }
-    });
-  }
 
   els.closeInspectorBtn.addEventListener("click", () => closeInspector(true));
 

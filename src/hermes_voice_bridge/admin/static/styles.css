@@ -1037,76 +1037,134 @@ body {
 }
 
 /* =========================================================================
-   4. 3-Column Bottom Dock (Unpaired · Timeouts · Diagnostics)
+   4. Unified Options Menu (Theme Switch + Section Tabs)
    ========================================================================= */
 
-.bottom-dock {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  background-color: var(--recessed);
-  border-top: 1px solid var(--rule);
+.rail-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 2px;
+  background-color: var(--gold);
+  color: #080B0E;
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1;
 }
 
-.dock-cell {
-  min-height: 76px;
-  padding: var(--space-3) var(--space-6);
+.btn-rail.btn-rail-active {
+  border-color: var(--gold);
+  color: #FFFFFF;
+  box-shadow: inset 0 -2px 0 var(--gold);
+}
+
+.options-theme-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background-color: var(--recessed);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+
+.theme-seg {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1.5px solid var(--control-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background-color: var(--surface-solid);
+  flex-shrink: 0;
+}
+
+.theme-seg-btn {
+  min-height: 44px;
+  min-width: 68px;
+  padding: 0 var(--space-3);
   border: 0;
   border-right: 1px solid var(--rule);
   background: transparent;
   color: var(--text);
   font-family: inherit;
-  text-align: left;
+  font-size: 0.9375rem;
+  font-weight: 600;
   cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  transition: background-color 120ms ease;
 }
 
-.dock-cell:last-child {
+.theme-seg-btn:last-child {
   border-right: 0;
 }
 
-.dock-cell:hover {
-  background-color: var(--row-hover);
+.theme-seg-btn[aria-pressed="true"] {
+  background-color: var(--action);
+  color: var(--action-fg);
 }
 
-.dock-cell.dock-active {
-  background-color: var(--surface-solid);
-  box-shadow: inset 0 2px 0 var(--gold-ui);
-}
-
-.dock-cell:focus-visible {
+.theme-seg-btn:focus-visible {
   outline: 2px solid var(--action);
   outline-offset: -3px;
   position: relative;
   z-index: 1;
 }
 
-.dock-val {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  font-size: 1rem;
-  line-height: 1.5rem;
-  font-weight: 600;
+.options-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-bottom: 1px solid var(--rule);
+  gap: 0;
 }
 
-.dock-val .tone-voice { color: var(--voice); }
-.dock-val .tone-fault { color: var(--fault); }
-
-.dock-action {
-  color: var(--action);
-  font-size: 0.875rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.dock-sub {
-  font-size: 0.875rem;
-  line-height: 1.25rem;
+.options-tab {
+  min-height: 44px;
+  padding: var(--space-2);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
   color: var(--detail);
+  font-family: inherit;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+}
+
+.options-tab:hover {
+  color: var(--text);
+  background-color: var(--row-hover);
+}
+
+.options-tab[aria-selected="true"] {
+  color: var(--text);
+  border-bottom-color: var(--gold-ui);
+}
+
+.options-tab:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: -3px;
+}
+
+.tab-count {
+  font-size: 0.75rem;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background-color: var(--recessed-solid);
+  border: 1px solid var(--rule);
+  color: var(--text);
+}
+
+.options-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
 }
 
 /* =========================================================================
@@ -1353,19 +1411,6 @@ body {
   .workbench-main.split-open .col-device-head {
     display: flex;
   }
-
-  .bottom-dock {
-    grid-template-columns: 1fr;
-  }
-
-  .dock-cell {
-    border-right: 0;
-    border-bottom: 1px solid var(--rule);
-  }
-
-  .dock-cell:last-child {
-    border-bottom: 0;
-  }
 }
 
 @media (max-width: 760px) {
@@ -1390,7 +1435,6 @@ body {
 
   .eq-rail,
   .house-bar,
-  .dock-cell,
   .inspector-banner,
   .inspector-body {
     padding-left: var(--space-4);

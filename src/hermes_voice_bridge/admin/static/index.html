@@ -108,7 +108,16 @@
         </div>
 
         <div class="eq-actions">
-          <button type="button" id="theme-toggle" class="btn btn-rail">Light theme</button>
+          <button
+            type="button"
+            id="options-btn"
+            class="btn btn-rail"
+            aria-controls="workbench-inspector"
+            aria-expanded="false"
+          >
+            <span>Options</span>
+            <span id="options-badge" class="rail-badge mono hidden"></span>
+          </button>
           <button type="button" id="signout-btn" class="btn btn-rail">Sign out</button>
         </div>
       </header>
@@ -148,7 +157,7 @@
               <span class="legend">CHANNEL 00 · ACOUSTIC STANDBY</span>
               <h2 class="pane-title">No room speakers paired</h2>
               <p class="detail-text">
-                Open the temporary browser simulator at <a class="inline-link mono" href="/">/</a> to test live voice right now, or register and pair a speaker from the dock below.
+                Open the temporary browser simulator at <a class="inline-link mono" href="/">/</a> to test live voice right now, or open Options to pair or register a speaker.
               </p>
               <div class="action-row">
                 <a class="btn btn-primary" href="/">Open voice simulator</a>
@@ -158,7 +167,7 @@
           </div>
         </section>
 
-        <!-- Flush Right Split-Pane Inspector (Device / Unpaired / Timeouts / Diagnostics) -->
+        <!-- Flush Right Split-Pane Workbench (Device Inspector OR Options Menu) -->
         <aside
           id="workbench-inspector"
           class="inspector-pane hidden"
@@ -236,176 +245,152 @@
               </form>
             </div>
 
-            <!-- Panel B: Unpaired Speakers & Simulated Discovery -->
-            <div id="panel-unpaired" class="inspector-panel hidden">
-              <p id="discovered-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-              <div id="discovered-list" class="stack-md"></div>
-              <p id="discovered-empty" class="detail-text">No unpaired speakers on the local network right now.</p>
-
-              <hr class="hairline" />
-
-              <details id="sim-details" class="sim-details">
-                <summary class="sim-summary">Register simulated speaker</summary>
-                <form id="discover-sim-form" class="stack-sm sim-form">
-                  <div class="field-group">
-                    <label for="sim-device-id" class="field-label">Device ID</label>
-                    <input id="sim-device-id" type="text" required class="text-input mono" placeholder="speaker-hallway" />
-                  </div>
-                  <div class="field-group">
-                    <label for="sim-device-name" class="field-label">Display name</label>
-                    <input id="sim-device-name" type="text" class="text-input" placeholder="Hallway speaker" />
-                  </div>
-                  <div class="action-row">
-                    <button type="submit" class="btn btn-primary">Discover speaker</button>
-                  </div>
-                </form>
-              </details>
-            </div>
-
-            <!-- Panel C: Independent Voice & Conversation Timeouts -->
-            <div id="panel-timeouts" class="inspector-panel hidden">
-              <form id="timeouts-form" class="stack-md">
-                <div class="field-group">
-                  <div class="label-with-unit">
-                    <label for="silence-timeout-input" class="field-label">Live voice silence</label>
-                    <span class="mono unit-hint">seconds</span>
-                  </div>
-                  <div class="preset-row" role="group" aria-label="Live voice silence presets">
-                    <button type="button" class="preset-chip mono" data-silence-preset="10">10s</button>
-                    <button type="button" class="preset-chip mono" data-silence-preset="15">15s</button>
-                    <button type="button" class="preset-chip mono" data-silence-preset="30">30s</button>
-                    <button type="button" class="preset-chip mono" data-silence-preset="60">60s</button>
-                  </div>
-                  <div class="custom-timeout-row">
-                    <span class="detail-text custom-timeout-label">Custom (sec)</span>
-                    <input
-                      id="silence-timeout-input"
-                      type="number"
-                      min="1"
-                      step="1"
-                      required
-                      class="text-input mono compact-input"
-                    />
-                  </div>
-                  <p class="detail-text hint-copy">
-                    Closes the live voice connection after silence while keeping the room conversation resumable.
-                  </p>
+            <!-- Panel B: Unified Options Menu (Theme + Unpaired + Timeouts + Connections) -->
+            <div id="panel-options" class="inspector-panel hidden">
+              <div class="options-theme-row">
+                <div class="stack-xs">
+                  <span class="field-label">Appearance</span>
+                  <span class="detail-text hint-copy">Porcelain light or anodized graphite dark</span>
                 </div>
+                <div class="theme-seg" role="group" aria-label="Console theme">
+                  <button type="button" id="theme-light-btn" class="theme-seg-btn" data-set-theme="light" aria-pressed="false">Light</button>
+                  <button type="button" id="theme-dark-btn" class="theme-seg-btn" data-set-theme="dark" aria-pressed="true">Dark</button>
+                </div>
+              </div>
+
+              <div class="options-tabs" role="tablist" aria-label="Options sections">
+                <button type="button" class="options-tab" role="tab" id="tab-unpaired" data-options-tab="unpaired" aria-selected="true">
+                  <span>Speakers</span>
+                  <span id="tab-unpaired-count" class="mono tab-count hidden">0</span>
+                </button>
+                <button type="button" class="options-tab" role="tab" id="tab-timeouts" data-options-tab="timeouts" aria-selected="false">
+                  <span>Timeouts</span>
+                </button>
+                <button type="button" class="options-tab" role="tab" id="tab-diagnostics" data-options-tab="diagnostics" aria-selected="false">
+                  <span>Connections</span>
+                </button>
+              </div>
+
+              <!-- Sub-panel: Unpaired Speakers & Simulated Discovery -->
+              <div id="opt-unpaired" class="options-subpanel" role="tabpanel" aria-labelledby="tab-unpaired">
+                <p id="discovered-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <div id="discovered-list" class="stack-md"></div>
+                <p id="discovered-empty" class="detail-text">No unpaired speakers on the local network right now.</p>
 
                 <hr class="hairline" />
 
-                <div class="field-group">
-                  <div class="label-with-unit">
-                    <label for="inactivity-timeout-input" class="field-label">Room conversation window</label>
-                    <span id="inactivity-minutes-readout" class="mono unit-hint">30 min</span>
+                <details id="sim-details" class="sim-details">
+                  <summary class="sim-summary">Register simulated speaker</summary>
+                  <form id="discover-sim-form" class="stack-sm sim-form">
+                    <div class="field-group">
+                      <label for="sim-device-id" class="field-label">Device ID</label>
+                      <input id="sim-device-id" type="text" required class="text-input mono" placeholder="speaker-hallway" />
+                    </div>
+                    <div class="field-group">
+                      <label for="sim-device-name" class="field-label">Display name</label>
+                      <input id="sim-device-name" type="text" class="text-input" placeholder="Hallway speaker" />
+                    </div>
+                    <div class="action-row">
+                      <button type="submit" class="btn btn-primary">Discover speaker</button>
+                    </div>
+                  </form>
+                </details>
+              </div>
+
+              <!-- Sub-panel: Independent Voice & Conversation Timeouts -->
+              <div id="opt-timeouts" class="options-subpanel hidden" role="tabpanel" aria-labelledby="tab-timeouts">
+                <form id="timeouts-form" class="stack-md">
+                  <div class="field-group">
+                    <div class="label-with-unit">
+                      <label for="silence-timeout-input" class="field-label">Live voice silence</label>
+                      <span class="mono unit-hint">seconds</span>
+                    </div>
+                    <div class="preset-row" role="group" aria-label="Live voice silence presets">
+                      <button type="button" class="preset-chip mono" data-silence-preset="10">10s</button>
+                      <button type="button" class="preset-chip mono" data-silence-preset="15">15s</button>
+                      <button type="button" class="preset-chip mono" data-silence-preset="30">30s</button>
+                      <button type="button" class="preset-chip mono" data-silence-preset="60">60s</button>
+                    </div>
+                    <div class="custom-timeout-row">
+                      <span class="detail-text custom-timeout-label">Custom (sec)</span>
+                      <input
+                        id="silence-timeout-input"
+                        type="number"
+                        min="1"
+                        step="1"
+                        required
+                        class="text-input mono compact-input"
+                      />
+                    </div>
+                    <p class="detail-text hint-copy">
+                      Closes the live voice connection after silence while keeping the room conversation resumable.
+                    </p>
                   </div>
-                  <div class="preset-row" role="group" aria-label="Room inactivity presets">
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="900">15m</button>
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="1800">30m</button>
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="3600">1h</button>
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="7200">2h</button>
+
+                  <hr class="hairline" />
+
+                  <div class="field-group">
+                    <div class="label-with-unit">
+                      <label for="inactivity-timeout-input" class="field-label">Room conversation window</label>
+                      <span id="inactivity-minutes-readout" class="mono unit-hint">30 min</span>
+                    </div>
+                    <div class="preset-row" role="group" aria-label="Room inactivity presets">
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="900">15m</button>
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="1800">30m</button>
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="3600">1h</button>
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="7200">2h</button>
+                    </div>
+                    <div class="custom-timeout-row">
+                      <span class="detail-text custom-timeout-label">Custom (sec)</span>
+                      <input
+                        id="inactivity-timeout-input"
+                        type="number"
+                        min="1"
+                        step="1"
+                        required
+                        class="text-input mono compact-input"
+                      />
+                    </div>
+                    <p class="detail-text hint-copy">
+                      Starts a fresh Hermes conversation on the next normal wake after inactivity.
+                    </p>
                   </div>
-                  <div class="custom-timeout-row">
-                    <span class="detail-text custom-timeout-label">Custom (sec)</span>
-                    <input
-                      id="inactivity-timeout-input"
-                      type="number"
-                      min="1"
-                      step="1"
-                      required
-                      class="text-input mono compact-input"
-                    />
+
+                  <div class="action-row">
+                    <button type="submit" class="btn btn-primary btn-wide">Save timeouts</button>
                   </div>
-                  <p class="detail-text hint-copy">
-                    Starts a fresh Hermes conversation on the next normal wake after inactivity.
-                  </p>
+                  <p id="timeouts-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                </form>
+              </div>
+
+              <!-- Sub-panel: Bridge Connections Diagnostics -->
+              <div id="opt-diagnostics" class="options-subpanel hidden" role="tabpanel" aria-labelledby="tab-diagnostics">
+                <p id="diagnostics-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+
+                <div id="diag-hermes" class="aperture">
+                  <div class="diag-top">
+                    <strong class="diag-name">Hermes Gateway</strong>
+                    <span class="status-label mono" data-diag-badge="hermes">Not checked</span>
+                  </div>
+                  <p class="aperture-sub" data-diag-summary="hermes">Run a connection check to verify reachability.</p>
+                </div>
+
+                <div id="diag-gpt-live" class="aperture">
+                  <div class="diag-top">
+                    <strong class="diag-name">GPT-Live Voice</strong>
+                    <span class="status-label mono" data-diag-badge="gpt_live">Not checked</span>
+                  </div>
+                  <p class="aperture-sub" data-diag-summary="gpt_live">Run a connection check to verify subscription readiness.</p>
                 </div>
 
                 <div class="action-row">
-                  <button type="submit" class="btn btn-primary btn-wide">Save timeouts</button>
+                  <button type="button" id="panel-check-connections-btn" class="btn btn-primary">Check connections</button>
                 </div>
-                <p id="timeouts-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-              </form>
-            </div>
-
-            <!-- Panel D: Bridge Connections Diagnostics -->
-            <div id="panel-diagnostics" class="inspector-panel hidden">
-              <p id="diagnostics-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-
-              <div id="diag-hermes" class="aperture">
-                <div class="diag-top">
-                  <strong class="diag-name">Hermes Gateway</strong>
-                  <span class="status-label mono" data-diag-badge="hermes">Not checked</span>
-                </div>
-                <p class="aperture-sub" data-diag-summary="hermes">Run a connection check to verify reachability.</p>
-              </div>
-
-              <div id="diag-gpt-live" class="aperture">
-                <div class="diag-top">
-                  <strong class="diag-name">GPT-Live Voice</strong>
-                  <span class="status-label mono" data-diag-badge="gpt_live">Not checked</span>
-                </div>
-                <p class="aperture-sub" data-diag-summary="gpt_live">Run a connection check to verify subscription readiness.</p>
-              </div>
-
-              <div class="action-row">
-                <button type="button" id="panel-check-connections-btn" class="btn btn-primary">Check connections</button>
               </div>
             </div>
           </div>
         </aside>
       </main>
-
-      <!-- 4. 3-Column Bottom Dock: Unpaired + Timeouts + Diagnostics -->
-      <footer class="bottom-dock" aria-label="Bridge settings and discovery">
-        <button
-          type="button"
-          id="dock-unpaired"
-          class="dock-cell"
-          data-dock-panel="unpaired"
-          aria-controls="workbench-inspector"
-          aria-expanded="false"
-        >
-          <span class="legend">UNPAIRED SPEAKERS</span>
-          <span class="dock-val">
-            <span id="dock-unpaired-val">None on local network</span>
-            <span class="dock-action">Pair →</span>
-          </span>
-          <span id="dock-unpaired-sub" class="dock-sub">Discover or register a simulated speaker</span>
-        </button>
-
-        <button
-          type="button"
-          id="dock-timeouts"
-          class="dock-cell"
-          data-dock-panel="timeouts"
-          aria-controls="workbench-inspector"
-          aria-expanded="false"
-        >
-          <span class="legend">VOICE &amp; ROOM TIMEOUTS</span>
-          <span class="dock-val">
-            <span id="dock-timeouts-val" class="mono">15 s / 30 min</span>
-            <span class="dock-action">Adjust →</span>
-          </span>
-          <span class="dock-sub">Live silence · Room conversation window</span>
-        </button>
-
-        <button
-          type="button"
-          id="dock-diagnostics"
-          class="dock-cell"
-          data-dock-panel="diagnostics"
-          aria-controls="workbench-inspector"
-          aria-expanded="false"
-        >
-          <span class="legend">BRIDGE CONNECTIONS</span>
-          <span class="dock-val">
-            <span id="dock-diag-val">Not checked</span>
-            <span class="dock-action">Inspect →</span>
-          </span>
-          <span id="dock-diag-sub" class="dock-sub mono">Hermes Gateway · GPT-Live Voice</span>
-        </button>
-      </footer>
     </div>
   </div>
 
