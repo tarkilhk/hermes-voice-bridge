@@ -1002,20 +1002,22 @@ class VoiceCoordinator:
         *,
         room_id: str | None = None,
         display_name: str | None = None,
-    ) -> Any:
+    ) -> tuple[Any, bool]:
         """Pair a discovered speaker and optionally bind it to ``room_id``."""
-        record = await self._device_registry.pair_device(
+        record, delivered = await self._device_registry.pair_device(
             device_id, room_id=room_id, display_name=display_name
         )
         if record.connected and record.sink is not None and record.room_id:
             async with self._wake_lock:
                 self._rooms[record.room_id] = (record.sink, device_id)
             await self._broadcast_room_status()
-        return record
+        return record, delivered
 
-    async def reassign_device_room(self, device_id: str, new_room_id: str) -> Any:
+    async def reassign_device_room(self, device_id: str, new_room_id: str) -> tuple[Any, bool]:
         """Move ONLY ``device_id`` to ``new_room_id`` without affecting any other speaker."""
-        record, old_room_id = await self._device_registry.assign_room(device_id, new_room_id)
+        record, old_room_id, delivered = await self._device_registry.assign_room(
+            device_id, new_room_id
+        )
         sink = record.sink
         async with self._wake_lock:
             if (
@@ -1040,7 +1042,7 @@ class VoiceCoordinator:
                 self._rooms[record.room_id] = (sink, device_id)
 
         await self._broadcast_room_status()
-        return record
+        return record, delivered
 
     async def wake(self, room_id: str, *, device_id: str | None = None) -> None:
         """Initiate a Live voice connection for ``room_id`` and start pre-connect audio buffering.

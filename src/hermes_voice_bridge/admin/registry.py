@@ -116,6 +116,7 @@ class DeviceRecord:
             "volume": self.volume,
             "wake_sensitivity": round(self.wake_sensitivity, 2),
             "report_age_s": report_age_s,
+            "stale_after_s": stale_after_s,
             "telemetry_stale": cloud_state == "unknown",
         }
 
@@ -457,7 +458,7 @@ class DeviceRegistry:
         *,
         room_id: str | None = None,
         display_name: str | None = None,
-    ) -> DeviceRecord:
+    ) -> tuple[DeviceRecord, bool]:
         record = self._devices.get(device_id)
         if record is None:
             raise KeyError(f"Unknown device: {device_id}")
@@ -467,9 +468,7 @@ class DeviceRegistry:
         if room_id is not None:
             cleaned_room = room_id.strip()
             record.room_id = cleaned_room or None
-        if record.connected:
-            record.last_report_at = self._clock()
-        await self._send_device_command(
+        delivered = await self._send_device_command(
             record,
             "pair",
             {
@@ -479,14 +478,14 @@ class DeviceRegistry:
             },
         )
         await self._notify("device_updated", record)
-        return record
+        return record, delivered
 
     async def assign_room(
         self,
         device_id: str,
         new_room_id: str,
-    ) -> tuple[DeviceRecord, str | None]:
-        """Reassign ONLY ``device_id`` to ``new_room_id`` and return ``(record, old_room_id)``."""
+    ) -> tuple[DeviceRecord, str | None, bool]:
+        """Reassign ONLY ``device_id`` to ``new_room_id`` and return ``(record, old_room_id, delivered)``."""
         record = self._devices.get(device_id)
         if record is None:
             raise KeyError(f"Unknown device: {device_id}")
@@ -495,42 +494,41 @@ class DeviceRegistry:
             raise ValueError("room_id must be non-empty")
         old_room_id = record.room_id
         record.room_id = cleaned_room
-        if record.connected:
-            record.last_report_at = self._clock()
-        await self._send_device_command(
+        delivered = await self._send_device_command(
             record,
             "assign_room",
             {"room_id": cleaned_room, "previous_room_id": old_room_id},
         )
         await self._notify("device_updated", record)
-        return record, old_room_id
+        return record, old_room_id, delivered
 
-    async def set_volume(self, device_id: str, volume: int) -> DeviceRecord:
+    async def set_volume(self, device_id: str, volume: int) -> tuple[DeviceRecord, bool]:
         record = self._devices.get(device_id)
         if record is None:
             raise KeyError(f"Unknown device: {device_id}")
         if isinstance(volume, bool) or not isinstance(volume, int) or not (0 <= volume <= 100):
             raise ValueError("volume must be an integer between 0 and 100")
         record.volume = volume
-        if record.connected:
-            record.last_report_at = self._clock()
-        await self._send_device_command(record, "set_volume", {"volume": volume})
+        delivered = await self._send_device_command(record, "set_volume", {"volume": volume})
         await self._notify("device_updated", record)
-        return record
+        return record, delivered
 
-    async def play_test_audio(self, device_id: str) -> DeviceRecord:
+    async def play_test_audio(self, device_id: str) -> tuple[DeviceRecord, bool]:
         record = self._devices.get(device_id)
         if record is None:
             raise KeyError(f"Unknown device: {device_id}")
+        if not record.connected or record.sink is None or record.sink.is_closed:
+            return record, False
         now = self._clock()
-        record.last_test_audio_at = now
-        if record.connected:
-            record.last_report_at = now
-        await self._send_device_command(record, "play_test_audio", {"tone": "chime"})
+        delivered = await self._send_device_command(record, "play_test_audio", {"tone": "chime"})
+        if delivered:
+            record.last_test_audio_at = now
         await self._notify("device_updated", record)
-        return record
+        return record, delivered
 
-    async def set_wake_sensitivity(self, device_id: str, sensitivity: float) -> DeviceRecord:
+    async def set_wake_sensitivity(
+        self, device_id: str, sensitivity: float
+    ) -> tuple[DeviceRecord, bool]:
         record = self._devices.get(device_id)
         if record is None:
             raise KeyError(f"Unknown device: {device_id}")
@@ -542,13 +540,11 @@ class DeviceRegistry:
             raise ValueError("wake_sensitivity must be a number between 0.0 and 1.0")
         rounded = round(float(sensitivity), 2)
         record.wake_sensitivity = rounded
-        if record.connected:
-            record.last_report_at = self._clock()
-        await self._send_device_command(
+        delivered = await self._send_device_command(
             record, "set_wake_sensitivity", {"wake_sensitivity": rounded}
         )
         await self._notify("device_updated", record)
-        return record
+        return record, delivered
 
     async def _send_device_command(
         self,

@@ -162,7 +162,7 @@ def mount_admin_routes(
         if display_name is not None and not isinstance(display_name, str):
             return _json_error(400, "invalid_display_name", "display_name must be a string.")
         try:
-            record = await coordinator.pair_device(
+            record, delivered = await coordinator.pair_device(
                 device_id,
                 room_id=room_id,
                 display_name=display_name,
@@ -172,6 +172,7 @@ def mount_admin_routes(
         return web.json_response(
             {
                 "ok": True,
+                "delivered": delivered,
                 "device": record.to_public_dict(
                     now=registry._clock(), stale_after_s=registry.stale_after_s
                 ),
@@ -186,7 +187,7 @@ def mount_admin_routes(
         if not isinstance(room_id, str) or not room_id.strip():
             return _json_error(400, "invalid_room_id", "room_id must be a non-empty string.")
         try:
-            record = await coordinator.reassign_device_room(device_id, room_id.strip())
+            record, delivered = await coordinator.reassign_device_room(device_id, room_id.strip())
         except KeyError:
             return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
         except ValueError as exc:
@@ -194,6 +195,7 @@ def mount_admin_routes(
         return web.json_response(
             {
                 "ok": True,
+                "delivered": delivered,
                 "device": record.to_public_dict(
                     now=registry._clock(), stale_after_s=registry.stale_after_s
                 ),
@@ -206,7 +208,7 @@ def mount_admin_routes(
         payload = await _read_json_object(request)
         volume = payload.get("volume")
         try:
-            record = await registry.set_volume(device_id, volume)  # type: ignore[arg-type]
+            record, delivered = await registry.set_volume(device_id, volume)  # type: ignore[arg-type]
         except KeyError:
             return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
         except ValueError as exc:
@@ -214,6 +216,7 @@ def mount_admin_routes(
         return web.json_response(
             {
                 "ok": True,
+                "delivered": delivered,
                 "device": record.to_public_dict(
                     now=registry._clock(), stale_after_s=registry.stale_after_s
                 ),
@@ -224,12 +227,19 @@ def mount_admin_routes(
         auth_mgr.require_auth(request)
         device_id = request.match_info["device_id"].strip()
         try:
-            record = await registry.play_test_audio(device_id)
+            record, delivered = await registry.play_test_audio(device_id)
         except KeyError:
             return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        if not delivered:
+            return _json_error(
+                409,
+                "device_offline",
+                "Speaker is offline and could not receive test audio.",
+            )
         return web.json_response(
             {
                 "ok": True,
+                "delivered": True,
                 "device": record.to_public_dict(
                     now=registry._clock(), stale_after_s=registry.stale_after_s
                 ),
@@ -242,7 +252,7 @@ def mount_admin_routes(
         payload = await _read_json_object(request)
         sensitivity = payload.get("wake_sensitivity")
         try:
-            record = await registry.set_wake_sensitivity(
+            record, delivered = await registry.set_wake_sensitivity(
                 device_id, sensitivity  # type: ignore[arg-type]
             )
         except KeyError:
@@ -252,6 +262,7 @@ def mount_admin_routes(
         return web.json_response(
             {
                 "ok": True,
+                "delivered": delivered,
                 "device": record.to_public_dict(
                     now=registry._clock(), stale_after_s=registry.stale_after_s
                 ),
@@ -316,22 +327,49 @@ def mount_admin_routes(
 
         async def _writer() -> None:
             try:
+                last_cloud_states: dict[str, str] = {}
+
+                def _capture_cloud_states(devs: list[dict[str, Any]]) -> dict[str, str]:
+                    return {str(d["device_id"]): str(d["cloud_mic_state"]) for d in devs}
+
+                initial_all = registry.list_devices()
+                last_cloud_states = _capture_cloud_states(initial_all)
                 await ws.send_str(
                     json.dumps(
                         {
                             "type": "snapshot",
-                            "devices": registry.list_devices(paired=True),
-                            "discovered_devices": registry.list_devices(paired=False),
+                            "devices": [d for d in initial_all if d["paired"]],
+                            "discovered_devices": [d for d in initial_all if not d["paired"]],
                             "timeouts": coordinator.get_timeout_settings(),
                         },
                         ensure_ascii=False,
                     )
                 )
+                poll_interval = min(2.0, max(0.25, registry.stale_after_s / 4.0))
                 while not ws.closed:
-                    event = await queue.get()
-                    if ws.closed:
-                        break
-                    await ws.send_str(json.dumps(event, ensure_ascii=False))
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=poll_interval)
+                        if ws.closed:
+                            break
+                        if isinstance(event.get("devices"), list):
+                            last_cloud_states = _capture_cloud_states(event["devices"])
+                        await ws.send_str(json.dumps(event, ensure_ascii=False))
+                    except TimeoutError:
+                        if ws.closed:
+                            break
+                        current_all = registry.list_devices()
+                        current_cloud = _capture_cloud_states(current_all)
+                        if current_cloud != last_cloud_states:
+                            last_cloud_states = current_cloud
+                            await ws.send_str(
+                                json.dumps(
+                                    {
+                                        "type": "device_updated",
+                                        "devices": current_all,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            )
             except asyncio.CancelledError:
                 return
             except Exception:

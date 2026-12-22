@@ -543,6 +543,18 @@ async def test_cloud_mic_transmission_reported_separately_and_staleness() -> Non
                 assert dev["cloud_mic_label"] == "Cloud mic status unknown"
                 assert dev["telemetry_stale"] is True
 
+                # Admin commands must NOT falsely refresh microphone telemetry freshness.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/devices/speaker-kitchen/volume",
+                    headers=headers,
+                    json={"volume": 65},
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["delivered"] is True
+                dev = await _find_device(http, bridge.base_url, "speaker-kitchen", headers=headers)
+                assert dev["cloud_mic_state"] == "unknown"
+                assert dev["cloud_mic_label"] == "Cloud mic status unknown"
+
                 await spk.send_telemetry(state="idle", capture_mode="idle")
                 dev = await _wait_for_device_match(
                     http,
@@ -775,6 +787,25 @@ async def test_discover_pair_and_targeted_device_controls() -> None:
                         disc = (await resp.json())["device"]
                         assert disc["paired"] is False
                         assert disc["device_id"] == "speaker-hallway"
+
+                    # Offline speaker cannot play test audio (409) and reports delivered=False on saved volume.
+                    async with http.post(
+                        f"{bridge.base_url}/api/admin/devices/speaker-hallway/test-audio",
+                        headers=headers,
+                        json={},
+                    ) as resp:
+                        assert resp.status == 409
+                        assert (await resp.json())["error"] == "device_offline"
+
+                    async with http.post(
+                        f"{bridge.base_url}/api/admin/devices/speaker-hallway/volume",
+                        headers=headers,
+                        json={"volume": 40},
+                    ) as resp:
+                        assert resp.status == 200
+                        vol_body = await resp.json()
+                        assert vol_body["delivered"] is False
+                        assert vol_body["device"]["volume"] == 40
                 finally:
                     await patio.close()
 
@@ -926,9 +957,10 @@ async def test_admin_ui_assets_aurora_gold_design_and_scope_exclusions() -> None
                 ):
                     assert token in css
 
-                # Exact action verbs & separated cloud mic labels.
-                for label in ("Save timeouts", "Check connections", "Play test audio"):
+                # Exact action verbs, safe POST login form without name="token", & cloud mic labels.
+                for label in ("Save timeouts", "Check connections", "Play test audio", 'method="post"'):
                     assert label in html
+                assert 'name="token"' not in html
                 for label in ("View device", "Pair device", "Cloud mic status unknown"):
                     assert label in js
 
