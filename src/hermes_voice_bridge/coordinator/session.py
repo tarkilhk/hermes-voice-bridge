@@ -904,7 +904,7 @@ class VoiceCoordinator:
             if self._active_call is not None and self._active_call.room_id == room_id
             else "idle"
         )
-        await self._device_registry.register_connection(
+        record = await self._device_registry.register_connection(
             effective_device_id,
             sink,
             room_id=room_id,
@@ -913,12 +913,17 @@ class VoiceCoordinator:
             initial_state="listening" if current_state == "connecting" else current_state,
             report_telemetry=report_telemetry,
         )
+        # Keep authoritative room mapping synchronized if an existing paired device reconnected.
+        effective_room = record.room_id or room_id
+        if effective_room != room_id and self._rooms.get(room_id, (None, None))[0] is sink:
+            del self._rooms[room_id]
+        self._rooms[effective_room] = (sink, device_id)
         await self._send_json(
             sink,
             {
                 "type": "state",
                 "state": current_state,
-                "room_id": room_id,
+                "room_id": effective_room,
                 "active_room_id": self.active_room_id,
             },
         )
@@ -927,6 +932,7 @@ class VoiceCoordinator:
     async def detach_room(self, room_id: str, sink: RoomTransportSink | None = None) -> None:
         """Detach a room client transport sink and close its live voice connection if active."""
         device_id_to_unregister: str | None = None
+        freed_rooms: list[str] = []
         async with self._wake_lock:
             if sink is not None:
                 device_id_to_unregister = self._sink_to_device_id.pop(id(sink), None)
@@ -935,6 +941,7 @@ class VoiceCoordinator:
                 if device_id_to_unregister is None:
                     device_id_to_unregister = existing[1] or f"{room_id}-device"
                 del self._rooms[room_id]
+                freed_rooms.append(room_id)
             elif sink is not None:
                 # If the device was reassigned to another room, remove that room entry too.
                 for rid, (room_sink, rid_dev) in list(self._rooms.items()):
@@ -942,6 +949,7 @@ class VoiceCoordinator:
                         if device_id_to_unregister is None:
                             device_id_to_unregister = rid_dev or f"{rid}-device"
                         del self._rooms[rid]
+                        freed_rooms.append(rid)
 
             if self._active_call is not None and (
                 (sink is not None and self._active_call.sink is sink)
@@ -950,6 +958,12 @@ class VoiceCoordinator:
                 await self._teardown_call(self._active_call, reason="client_disconnected")
         if device_id_to_unregister is not None:
             await self._device_registry.unregister_connection(device_id_to_unregister, sink=sink)
+        # If another connected paired speaker remains in any freed room, restore its mapping.
+        for rid in freed_rooms:
+            if rid not in self._rooms:
+                remaining = self._device_registry.find_connected_device_for_room(rid, exclude_sink=sink)
+                if remaining is not None and remaining.sink is not None:
+                    self._rooms[rid] = (remaining.sink, remaining.device_id)
         await self._broadcast_room_status()
 
     async def attach_device(
@@ -980,6 +994,7 @@ class VoiceCoordinator:
 
     async def detach_device(self, device_id: str, sink: RoomTransportSink | None = None) -> None:
         """Detach a speaker device transport and clean up any room attachment."""
+        freed_rooms: list[str] = []
         async with self._wake_lock:
             if sink is not None:
                 self._sink_to_device_id.pop(id(sink), None)
@@ -988,12 +1003,18 @@ class VoiceCoordinator:
                     sink is None and rid_dev == device_id
                 ):
                     del self._rooms[rid]
+                    freed_rooms.append(rid)
             if self._active_call is not None and (
                 (sink is not None and self._active_call.sink is sink)
                 or (sink is None and self._active_call.device_id == device_id)
             ):
                 await self._teardown_call(self._active_call, reason="client_disconnected")
         await self._device_registry.unregister_connection(device_id, sink=sink)
+        for rid in freed_rooms:
+            if rid not in self._rooms:
+                remaining = self._device_registry.find_connected_device_for_room(rid, exclude_sink=sink)
+                if remaining is not None and remaining.sink is not None:
+                    self._rooms[rid] = (remaining.sink, remaining.device_id)
         await self._broadcast_room_status()
 
     async def pair_device(
@@ -1015,22 +1036,21 @@ class VoiceCoordinator:
 
     async def reassign_device_room(self, device_id: str, new_room_id: str) -> tuple[Any, bool]:
         """Move ONLY ``device_id`` to ``new_room_id`` without affecting any other speaker."""
-        record, old_room_id, delivered = await self._device_registry.assign_room(
-            device_id, new_room_id
-        )
-        sink = record.sink
-        async with self._wake_lock:
-            if (
-                old_room_id
-                and old_room_id != record.room_id
-                and old_room_id in self._rooms
-                and (sink is None or self._rooms[old_room_id][0] is sink)
-            ):
-                del self._rooms[old_room_id]
+        cleaned_room = new_room_id.strip()
+        if not cleaned_room:
+            raise ValueError("room_id must be non-empty")
 
+        async with self._wake_lock:
+            existing = self._device_registry.get_device(device_id)
+            if existing is None:
+                raise KeyError(f"Unknown device: {device_id}")
+            old_room_id = existing.room_id
+            sink = existing.sink
+
+            # Tear down any active call for this device BEFORE updating its authoritative room_id.
             if (
                 self._active_call is not None
-                and old_room_id != record.room_id
+                and old_room_id != cleaned_room
                 and (
                     (sink is not None and self._active_call.sink is sink)
                     or self._active_call.device_id == device_id
@@ -1038,13 +1058,38 @@ class VoiceCoordinator:
             ):
                 await self._teardown_call(self._active_call, reason="room_reassigned")
 
+            record, old_room_id, delivered = await self._device_registry.assign_room(
+                device_id, cleaned_room
+            )
+            sink = record.sink
+
+            if (
+                old_room_id
+                and old_room_id != record.room_id
+                and old_room_id in self._rooms
+                and sink is not None
+                and self._rooms[old_room_id][0] is sink
+            ):
+                del self._rooms[old_room_id]
+                remaining = self._device_registry.find_connected_device_for_room(
+                    old_room_id, exclude_sink=sink
+                )
+                if remaining is not None and remaining.sink is not None:
+                    self._rooms[old_room_id] = (remaining.sink, remaining.device_id)
+
             if record.connected and sink is not None and record.room_id:
                 self._rooms[record.room_id] = (sink, device_id)
 
         await self._broadcast_room_status()
         return record, delivered
 
-    async def wake(self, room_id: str, *, device_id: str | None = None) -> None:
+    async def wake(
+        self,
+        room_id: str,
+        *,
+        device_id: str | None = None,
+        sink: RoomTransportSink | None = None,
+    ) -> None:
         """Initiate a Live voice connection for ``room_id`` and start pre-connect audio buffering.
 
         Enforces a single active Live voice connection at a time: waking another room cleanly
@@ -1053,14 +1098,24 @@ class VoiceCoordinator:
         """
         async with self._wake_lock:
             room_entry = self._rooms.get(room_id)
-            if room_entry is None:
-                raise VoiceConnectionError(f"Room {room_id!r} is not attached")
-            sink, attached_device_id = room_entry
+            if sink is not None:
+                effective_sink = sink
+                attached_device_id = self._sink_to_device_id.get(id(sink)) or device_id
+                if room_entry is None:
+                    self._rooms[room_id] = (sink, attached_device_id)
+            else:
+                if room_entry is None:
+                    raise VoiceConnectionError(f"Room {room_id!r} is not attached")
+                effective_sink, attached_device_id = room_entry
             effective_device_id = device_id or attached_device_id or f"{room_id}-device"
 
             if self._active_call is not None:
-                if self._active_call.room_id == room_id and not self._active_call.closed:
-                    # Already connecting or live in this room.
+                if (
+                    self._active_call.room_id == room_id
+                    and self._active_call.sink is effective_sink
+                    and not self._active_call.closed
+                ):
+                    # Already connecting or live on this speaker in this room.
                     return
                 await self._teardown_call(self._active_call, reason="switched_room")
 
@@ -1077,7 +1132,7 @@ class VoiceCoordinator:
             call = _ActiveCall(
                 room_id=room_id,
                 device_id=effective_device_id,
-                sink=sink,
+                sink=effective_sink,
                 pre_connect_buffer=pre_connect_buffer,
                 accumulator=accumulator,
                 call_id=self._next_call_id,
@@ -1087,12 +1142,11 @@ class VoiceCoordinator:
             await self._device_registry.update_device_state(
                 effective_device_id,
                 "connecting",
-                room_id=room_id,
                 capture_mode="local_buffering",
                 bridge_sending_to_cloud=False,
             )
             await self._send_json(
-                sink,
+                effective_sink,
                 {
                     "type": "state",
                     "state": "connecting",
@@ -1107,7 +1161,13 @@ class VoiceCoordinator:
                 name=f"voice-connect-{room_id}",
             )
 
-    def push_room_audio(self, room_id: str, pcm_bytes: bytes) -> int:
+    def push_room_audio(
+        self,
+        room_id: str,
+        pcm_bytes: bytes,
+        *,
+        sink: RoomTransportSink | None = None,
+    ) -> int:
         """Route inbound 24 kHz mono PCM16 audio from a room client.
 
         While ``connecting``, frames enter the bounded ``PreConnectAudioBuffer``; once the
@@ -1118,6 +1178,8 @@ class VoiceCoordinator:
             return 0
         call = self._active_call
         if call is None or call.closed or call.room_id != room_id:
+            return 0
+        if sink is not None and call.sink is not sink:
             return 0
 
         if call.voice_conn is None:
@@ -1136,17 +1198,32 @@ class VoiceCoordinator:
                     pass
         return sent
 
-    async def handle_barge_in(self, room_id: str, *, source: str = "client_frame") -> None:
+    async def handle_barge_in(
+        self,
+        room_id: str,
+        *,
+        source: str = "client_frame",
+        sink: RoomTransportSink | None = None,
+    ) -> None:
         """Handle an explicit barge-in signal from the room client."""
         call = self._active_call
         if call is None or call.closed or call.room_id != room_id:
             return
+        if sink is not None and call.sink is not sink:
+            return
         await self._perform_barge_in(call, source=source)
 
-    async def handle_playback_done(self, room_id: str) -> None:
+    async def handle_playback_done(
+        self,
+        room_id: str,
+        *,
+        sink: RoomTransportSink | None = None,
+    ) -> None:
         """Handle ``playback_done`` from the room client after audio playback finishes."""
         call = self._active_call
         if call is None or call.closed or call.room_id != room_id:
+            return
+        if sink is not None and call.sink is not sink:
             return
 
         call.assistant_streaming_started = False
@@ -1158,11 +1235,19 @@ class VoiceCoordinator:
 
         await self._policy.on_playback_done(_CallControlAdapter(self, call))
 
-    async def hangup(self, room_id: str, *, reason: str = "client_hangup") -> None:
+    async def hangup(
+        self,
+        room_id: str,
+        *,
+        reason: str = "client_hangup",
+        sink: RoomTransportSink | None = None,
+    ) -> None:
         """Close the active Live voice connection for ``room_id`` without cancelling Hermes work."""
         async with self._wake_lock:
             call = self._active_call
             if call is None or call.room_id != room_id:
+                return
+            if sink is not None and call.sink is not sink:
                 return
             await self._teardown_call(call, reason=reason)
 
@@ -2027,7 +2112,6 @@ class VoiceCoordinator:
             await self._device_registry.update_device_state(
                 call.device_id,
                 new_state,
-                room_id=call.room_id,
             )
         await self._send_json(
             call.sink,
@@ -2109,7 +2193,6 @@ class VoiceCoordinator:
                 await self._device_registry.update_device_state(
                     call.device_id,
                     "idle",
-                    room_id=call.room_id,
                     capture_mode="idle",
                     bridge_sending_to_cloud=False,
                 )

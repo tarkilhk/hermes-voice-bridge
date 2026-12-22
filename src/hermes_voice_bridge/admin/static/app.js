@@ -172,7 +172,7 @@
     drawerTriggerDeviceId: null,
     drawerDirty: { room: false, volume: false, sensitivity: false },
     discoveredDrafts: new Map(),
-    timeoutsDirty: false,
+    timeoutsDirty: { silence: false, inactivity: false },
     timeouts: {
       silence_timeout_s: 15,
       room_inactivity_timeout_s: 1800,
@@ -351,7 +351,7 @@
       state.drawerTriggerDeviceId = null;
       state.drawerDirty = { room: false, volume: false, sensitivity: false };
       state.discoveredDrafts.clear();
-      state.timeoutsDirty = false;
+      state.timeoutsDirty = { silence: false, inactivity: false };
       clearPrivateDom();
       if (moveFocus) {
         els.tokenInput.focus();
@@ -669,8 +669,10 @@
   function renderTimeouts(timeouts, force = false) {
     if (!timeouts) return;
     state.timeouts = timeouts;
-    if (force || !state.timeoutsDirty) {
+    if (force || !state.timeoutsDirty.silence) {
       els.silenceTimeoutInput.value = String(timeouts.silence_timeout_s);
+    }
+    if (force || !state.timeoutsDirty.inactivity) {
       els.inactivityTimeoutInput.value = String(timeouts.room_inactivity_timeout_s);
       updateInactivityReadout(timeouts.room_inactivity_timeout_s);
     }
@@ -810,8 +812,12 @@
       }
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (event) => {
       if (state.ws !== ws || !state.authenticated) return;
+      if (event && event.code === 4401) {
+        setAuthenticated(false, true);
+        return;
+      }
       setFeedState("reconnecting");
       state.reconnectTimer = setTimeout(() => {
         if (state.authenticated) {
@@ -1058,29 +1064,32 @@
   });
 
   els.silenceTimeoutInput.addEventListener("input", () => {
-    state.timeoutsDirty = true;
+    state.timeoutsDirty.silence = true;
   });
 
   els.inactivityTimeoutInput.addEventListener("input", () => {
-    state.timeoutsDirty = true;
+    state.timeoutsDirty.inactivity = true;
     updateInactivityReadout(els.inactivityTimeoutInput.value);
   });
 
   els.timeoutsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     hideAlert(els.timeoutsFeedback);
-    const silenceVal = Number.parseFloat(els.silenceTimeoutInput.value);
-    const inactivityVal = Number.parseFloat(els.inactivityTimeoutInput.value);
+    const payload = {};
+    if (state.timeoutsDirty.silence || (!state.timeoutsDirty.silence && !state.timeoutsDirty.inactivity)) {
+      payload.silence_timeout_s = Number.parseFloat(els.silenceTimeoutInput.value);
+    }
+    if (state.timeoutsDirty.inactivity || (!state.timeoutsDirty.silence && !state.timeoutsDirty.inactivity)) {
+      payload.room_inactivity_timeout_s = Number.parseFloat(els.inactivityTimeoutInput.value);
+    }
     const res = await apiFetch("/api/admin/settings/timeouts", {
       method: "PATCH",
-      body: JSON.stringify({
-        silence_timeout_s: silenceVal,
-        room_inactivity_timeout_s: inactivityVal,
-      }),
+      body: JSON.stringify(payload),
     });
     if (res.ok && res.body) {
-      state.timeoutsDirty = false;
-      renderTimeouts(res.body.timeouts, true);
+      if ("silence_timeout_s" in payload) state.timeoutsDirty.silence = false;
+      if ("room_inactivity_timeout_s" in payload) state.timeoutsDirty.inactivity = false;
+      renderTimeouts(res.body.timeouts, false);
       showAlert(els.timeoutsFeedback, "Saved voice and conversation timeouts.", "ok");
     } else if (res.status !== 401) {
       showAlert(

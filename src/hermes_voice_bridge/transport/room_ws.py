@@ -52,7 +52,17 @@ def create_room_app(
     app = web.Application()
     app[COORDINATOR_APP_KEY] = coordinator
 
-    async def handle_healthz(_: web.Request) -> web.Response:
+    auth_mgr, diag_svc = mount_admin_routes(
+        app,
+        coordinator=coordinator,
+        auth=admin_auth,
+        diagnostics=admin_diagnostics,
+    )
+
+    async def handle_healthz(request: web.Request) -> web.Response:
+        # When ADMIN_TOKEN is configured, keep device/room status private from unauthorized callers.
+        if auth_mgr.is_configured and not auth_mgr.is_authenticated(request):
+            return web.json_response({"ok": True, "status": "ok"})
         return web.json_response(
             {
                 "ok": True,
@@ -108,7 +118,7 @@ def create_room_app(
             async for msg in ws:
                 current_room_id = _effective_room_id(effective_device_id, room_id) or room_id
                 if msg.type == WSMsgType.BINARY:
-                    coordinator.push_room_audio(current_room_id, msg.data)
+                    coordinator.push_room_audio(current_room_id, msg.data, sink=sink)
                 elif msg.type == WSMsgType.TEXT:
                     await _handle_control_frame(
                         coordinator,
@@ -116,6 +126,8 @@ def create_room_app(
                         room_id=current_room_id,
                         default_device_id=device_id,
                         registered_device_id=effective_device_id,
+                        allow_device_override=True,
+                        require_paired=False,
                         raw=msg.data,
                     )
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
@@ -134,10 +146,19 @@ def create_room_app(
         if not device_id:
             raise web.HTTPBadRequest(text="device_id must be non-empty")
 
+        existing = coordinator.device_registry.get_device(device_id)
+        if existing is not None and existing.connected and existing.sink is not None and not existing.sink.is_closed:
+            raise web.HTTPConflict(text="Device is already connected")
+
         display_name = request.query.get("name")
         query_room = request.query.get("room_id")
         initial_room = query_room.strip() if query_room and query_room.strip() else None
-        paired = request.query.get("paired", "false").lower() in ("1", "true", "yes")
+        # Pairing is server-authoritative for already-known devices.
+        paired = (
+            existing.paired
+            if existing is not None
+            else request.query.get("paired", "false").lower() in ("1", "true", "yes")
+        )
         report_telemetry = request.query.get("report_telemetry", "1").lower() not in (
             "0",
             "false",
@@ -159,10 +180,12 @@ def create_room_app(
 
         try:
             async for msg in ws:
+                rec = coordinator.device_registry.get_device(device_id)
+                is_paired = bool(rec is not None and rec.paired)
                 current_room_id = _effective_room_id(device_id, initial_room)
                 if msg.type == WSMsgType.BINARY:
-                    if current_room_id:
-                        coordinator.push_room_audio(current_room_id, msg.data)
+                    if is_paired and current_room_id:
+                        coordinator.push_room_audio(current_room_id, msg.data, sink=sink)
                 elif msg.type == WSMsgType.TEXT:
                     await _handle_control_frame(
                         coordinator,
@@ -170,6 +193,8 @@ def create_room_app(
                         room_id=current_room_id,
                         default_device_id=device_id,
                         registered_device_id=device_id,
+                        allow_device_override=False,
+                        require_paired=True,
                         raw=msg.data,
                     )
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
@@ -189,13 +214,6 @@ def create_room_app(
     if static_dir.is_dir():
         app.router.add_static("/static", static_dir, show_index=False)
 
-    mount_admin_routes(
-        app,
-        coordinator=coordinator,
-        auth=admin_auth,
-        diagnostics=admin_diagnostics,
-    )
-
     return app
 
 
@@ -206,6 +224,8 @@ async def _handle_control_frame(
     room_id: str | None,
     default_device_id: str | None,
     registered_device_id: str,
+    allow_device_override: bool = True,
+    require_paired: bool = False,
     raw: str,
 ) -> None:
     try:
@@ -223,6 +243,18 @@ async def _handle_control_frame(
         return
 
     frame_type = payload.get("type")
+    if frame_type in ("wake", "hangup", "barge_in", "playback_done") and require_paired:
+        rec = coordinator.device_registry.get_device(registered_device_id)
+        if rec is None or not rec.paired:
+            await sink.send_json(
+                {
+                    "type": "alert",
+                    "code": "voice_error",
+                    "message": "Device must be paired before participating in room calls.",
+                }
+            )
+            return
+
     if frame_type == "wake":
         if not room_id:
             await sink.send_json(
@@ -233,22 +265,22 @@ async def _handle_control_frame(
                 }
             )
             return
-        frame_device = payload.get("device_id")
+        frame_device = payload.get("device_id") if allow_device_override else None
         effective_device = (
             frame_device.strip()
             if isinstance(frame_device, str) and frame_device.strip()
             else default_device_id
         )
-        await coordinator.wake(room_id, device_id=effective_device)
+        await coordinator.wake(room_id, device_id=effective_device, sink=sink)
     elif frame_type == "hangup":
         if room_id:
-            await coordinator.hangup(room_id, reason="client_hangup")
+            await coordinator.hangup(room_id, reason="client_hangup", sink=sink)
     elif frame_type == "barge_in":
         if room_id:
-            await coordinator.handle_barge_in(room_id, source="client_frame")
+            await coordinator.handle_barge_in(room_id, source="client_frame", sink=sink)
     elif frame_type == "playback_done":
         if room_id:
-            await coordinator.handle_playback_done(room_id)
+            await coordinator.handle_playback_done(room_id, sink=sink)
     elif frame_type == "device_telemetry":
         await coordinator.device_registry.record_device_telemetry(
             registered_device_id,

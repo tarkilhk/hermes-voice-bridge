@@ -56,6 +56,7 @@ class HermesClient:
         self._ready_event = asyncio.Event()
         self._ready_payload: dict[str, Any] | None = None
         self._ws_closed_error: Exception | None = None
+        self._connect_lock = asyncio.Lock()
 
         self._event_callbacks: list[EventCallback] = []
         self._event_queues: list[tuple[str | None, asyncio.Queue[HermesEvent]]] = []
@@ -178,6 +179,12 @@ class HermesClient:
         if self.is_ws_connected and self._ready_payload is not None:
             return self._ready_payload
 
+        async with self._connect_lock:
+            if self.is_ws_connected and self._ready_payload is not None:
+                return self._ready_payload
+            return await self._connect_locked()
+
+    async def _connect_locked(self) -> dict[str, Any]:
         session = self._ensure_http()
         params: dict[str, str] = {}
         if self._config.hermes_session_token:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -17,6 +18,11 @@ from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.voice.engine import VoiceEngine
 
 HermesProbe = Callable[[], Awaitable[bool]]
+
+_GENERIC_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
+_GENERIC_SECRET_PARAM_RE = re.compile(
+    r"(?i)\b(token|secret|api[_-]?key|authorization)\s*=\s*[^\s&;,\"']+"
+)
 
 
 class AdminDiagnosticsService:
@@ -45,6 +51,8 @@ class AdminDiagnosticsService:
     def _sanitize(self, text: str) -> str:
         cleaned = sanitize_sensitive_text(text, self._config.hermes_session_token)
         cleaned = sanitize_sensitive_text(cleaned, self._config.admin_token)
+        cleaned = _GENERIC_BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+        cleaned = _GENERIC_SECRET_PARAM_RE.sub(r"\1=[REDACTED]", cleaned)
         # Strip any newline stack fragments; keep single concise operator-facing sentence.
         single_line = " ".join(cleaned.splitlines()).strip()
         if len(single_line) > 240:
@@ -119,9 +127,17 @@ class AdminDiagnosticsService:
             engine_status = status.engines.get("gpt-live") or status.engines.get("gpt_live")
             if engine_status is None and status.engines:
                 engine_status = next(iter(status.engines.values()))
-            source = engine_status.source if engine_status is not None else "ChatGPT subscription"
-            auth_mode = engine_status.auth if engine_status is not None else "subscription"
-            model = engine_status.model if engine_status is not None else None
+            source = self._sanitize(
+                engine_status.source if engine_status is not None and engine_status.source else "ChatGPT subscription"
+            )
+            auth_mode = self._sanitize(
+                engine_status.auth if engine_status is not None and engine_status.auth else "subscription"
+            )
+            model = (
+                self._sanitize(engine_status.model)
+                if engine_status is not None and engine_status.model
+                else None
+            )
             return {
                 "service": "gpt_live",
                 "name": "GPT-Live Voice",
@@ -171,6 +187,12 @@ class AdminDiagnosticsService:
         """Run both independent checks and return a sanitized diagnostic report."""
         hermes_res = await self.check_hermes()
         gpt_live_res = await self.check_gpt_live()
+        if not hermes_res["ok"] and not gpt_live_res["ok"]:
+            if "voice-live" in gpt_live_res.get("summary", "").lower():
+                gpt_live_res = {
+                    **gpt_live_res,
+                    "summary": "Cannot verify GPT-Live readiness while Hermes Gateway is unreachable.",
+                }
         overall_ok = bool(hermes_res["ok"] and gpt_live_res["ok"])
         return {
             "ok": overall_ok,

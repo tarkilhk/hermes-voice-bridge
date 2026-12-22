@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import time
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +90,8 @@ def mount_admin_routes(
         return resp
 
     async def handle_auth_logout(request: web.Request) -> web.Response:
+        if not auth_mgr.verify_origin(request):
+            return _json_error(403, "origin_mismatch", "Request origin is not allowed.")
         cookie = request.cookies.get(ADMIN_COOKIE_NAME)
         auth_mgr.revoke_session(cookie)
         resp = web.json_response({"ok": True, "authenticated": False})
@@ -124,7 +128,7 @@ def mount_admin_routes(
         )
 
     async def handle_discover_device(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         payload = await _read_json_object(request)
         device_id = payload.get("device_id")
         if not isinstance(device_id, str) or not device_id.strip():
@@ -152,7 +156,7 @@ def mount_admin_routes(
         )
 
     async def handle_pair_device(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         device_id = request.match_info["device_id"].strip()
         payload = await _read_json_object(request) if request.can_read_body else {}
         room_id = payload.get("room_id")
@@ -180,7 +184,7 @@ def mount_admin_routes(
         )
 
     async def handle_assign_room(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         device_id = request.match_info["device_id"].strip()
         payload = await _read_json_object(request)
         room_id = payload.get("room_id")
@@ -203,7 +207,7 @@ def mount_admin_routes(
         )
 
     async def handle_set_volume(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         device_id = request.match_info["device_id"].strip()
         payload = await _read_json_object(request)
         volume = payload.get("volume")
@@ -224,7 +228,7 @@ def mount_admin_routes(
         )
 
     async def handle_test_audio(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         device_id = request.match_info["device_id"].strip()
         try:
             record, delivered = await registry.play_test_audio(device_id)
@@ -247,7 +251,7 @@ def mount_admin_routes(
         )
 
     async def handle_wake_sensitivity(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         device_id = request.match_info["device_id"].strip()
         payload = await _read_json_object(request)
         sensitivity = payload.get("wake_sensitivity")
@@ -279,7 +283,7 @@ def mount_admin_routes(
         return web.json_response({"ok": True, "timeouts": coordinator.get_timeout_settings()})
 
     async def handle_update_timeouts(request: web.Request) -> web.Response:
-        auth_mgr.require_auth(request)
+        auth_mgr.require_auth(request, check_origin=True)
         payload = await _read_json_object(request)
         silence_val = payload.get("silence_timeout_s")
         inactivity_val = payload.get("room_inactivity_timeout_s")
@@ -294,7 +298,10 @@ def mount_admin_routes(
             ("room_inactivity_timeout_s", inactivity_val),
         ):
             if val is not None and (
-                isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) <= 0
             ):
                 return _json_error(400, "invalid_timeout", f"{name} must be a positive number.")
         try:
@@ -309,7 +316,7 @@ def mount_admin_routes(
         return web.json_response({"ok": True, "timeouts": updated})
 
     async def handle_admin_ws(request: web.Request) -> web.StreamResponse:
-        auth_mgr.require_auth(request)
+        session_id = auth_mgr.require_auth(request, check_origin=True)
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
 
@@ -327,13 +334,12 @@ def mount_admin_routes(
 
         async def _writer() -> None:
             try:
-                last_cloud_states: dict[str, str] = {}
-
                 def _capture_cloud_states(devs: list[dict[str, Any]]) -> dict[str, str]:
                     return {str(d["device_id"]): str(d["cloud_mic_state"]) for d in devs}
 
                 initial_all = registry.list_devices()
                 last_cloud_states = _capture_cloud_states(initial_all)
+                last_push_at = time.monotonic()
                 await ws.send_str(
                     json.dumps(
                         {
@@ -345,22 +351,38 @@ def mount_admin_routes(
                         ensure_ascii=False,
                     )
                 )
-                poll_interval = min(2.0, max(0.25, registry.stale_after_s / 4.0))
+                poll_interval = min(1.0, max(0.2, registry.stale_after_s / 4.0))
+                sending_refresh_interval = max(0.25, registry.stale_after_s / 3.0)
                 while not ws.closed:
+                    if session_id is not None and not auth_mgr.verify_session(session_id):
+                        await ws.close(code=4401, message=b"Session expired or revoked")
+                        break
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=poll_interval)
                         if ws.closed:
                             break
+                        if session_id is not None and not auth_mgr.verify_session(session_id):
+                            await ws.close(code=4401, message=b"Session expired or revoked")
+                            break
                         if isinstance(event.get("devices"), list):
                             last_cloud_states = _capture_cloud_states(event["devices"])
+                        last_push_at = time.monotonic()
                         await ws.send_str(json.dumps(event, ensure_ascii=False))
                     except TimeoutError:
                         if ws.closed:
                             break
+                        if session_id is not None and not auth_mgr.verify_session(session_id):
+                            await ws.close(code=4401, message=b"Session expired or revoked")
+                            break
                         current_all = registry.list_devices()
                         current_cloud = _capture_cloud_states(current_all)
-                        if current_cloud != last_cloud_states:
+                        any_sending = any(s == "sending" for s in current_cloud.values())
+                        refresh_due = any_sending and (
+                            (time.monotonic() - last_push_at) >= sending_refresh_interval
+                        )
+                        if current_cloud != last_cloud_states or refresh_due:
                             last_cloud_states = current_cloud
+                            last_push_at = time.monotonic()
                             await ws.send_str(
                                 json.dumps(
                                     {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -73,11 +74,11 @@ class BridgeConfig:
 
         if not (1 <= self.bridge_port <= 65535):
             raise ValueError(f"BRIDGE_PORT must be between 1 and 65535, got {self.bridge_port}")
-        if self.silence_timeout_s <= 0:
+        if not math.isfinite(self.silence_timeout_s) or self.silence_timeout_s <= 0:
             raise ValueError(
                 f"SILENCE_TIMEOUT_S must be positive, got {self.silence_timeout_s}"
             )
-        if self.room_inactivity_timeout_s <= 0:
+        if not math.isfinite(self.room_inactivity_timeout_s) or self.room_inactivity_timeout_s <= 0:
             raise ValueError(
                 f"ROOM_INACTIVITY_TIMEOUT_S must be positive, got {self.room_inactivity_timeout_s}"
             )
@@ -85,7 +86,7 @@ class BridgeConfig:
             raise ValueError(
                 f"VOICE_CONTEXT_MAX_CHARS must be positive, got {self.voice_context_max_chars}"
             )
-        if self.admin_telemetry_stale_s <= 0:
+        if not math.isfinite(self.admin_telemetry_stale_s) or self.admin_telemetry_stale_s <= 0:
             raise ValueError(
                 f"ADMIN_TELEMETRY_STALE_S must be positive, got {self.admin_telemetry_stale_s}"
             )

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -294,7 +295,12 @@ class VoiceResiliencePolicy:
 
     def set_silence_timeout_s(self, value: float) -> float:
         """Update the Live voice connection silence timeout at runtime."""
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) <= 0
+        ):
             raise ValueError(f"silence_timeout_s must be positive, got {value!r}")
         self._silence_timeout_s = float(value)
         return self._silence_timeout_s

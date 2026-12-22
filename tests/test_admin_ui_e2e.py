@@ -990,3 +990,243 @@ async def test_admin_ui_assets_aurora_gold_design_and_scope_exclusions() -> None
                     payload = json.loads(raw)
                     for forbidden_key in ("transcripts", "recordings", "history", "memory", "approvals"):
                         assert forbidden_key not in payload
+
+
+# ---------------------------------------------------------------------------
+# Code-Review Security & Concurrency Regressions
+# ---------------------------------------------------------------------------
+
+
+async def test_healthz_hides_room_status_and_admin_ws_closes_on_logout_and_origin_check() -> None:
+    async with FakeHermesServer(token="hermes-tok") as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="hermes-tok",
+            admin_token="admin-secret-99",
+        )
+        engine = _ControllableVoiceEngine()
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, voice_engine=engine) as bridge:
+            async with (
+                SimulatedRoomClient(bridge.base_url, "kitchen", device_id="speaker-kitchen"),
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http,
+            ):
+                # 1. Unauthorized /healthz exposes only service health when ADMIN_TOKEN is configured.
+                async with http.get(f"{bridge.base_url}/healthz") as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body == {"ok": True, "status": "ok"}
+
+                # 2. Cookie login, foreign Origin rejected on mutation and WS.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/auth/login",
+                    json={"token": "admin-secret-99"},
+                ) as resp:
+                    assert resp.status == 200
+
+                async with http.patch(
+                    f"{bridge.base_url}/api/admin/settings/timeouts",
+                    headers={"Origin": "http://127.0.0.1:9999"},
+                    json={"silence_timeout_s": 10},
+                ) as resp:
+                    assert resp.status == 403
+
+                ws_url = bridge.base_url.replace("http://", "ws://", 1) + "/ws/admin"
+                with pytest.raises(aiohttp.WSServerHandshakeError) as exc_info:
+                    await http.ws_connect(ws_url, headers={"Origin": "http://127.0.0.1:9999"})
+                assert exc_info.value.status == 403
+
+                # 3. Open cookie-backed WS closes with 4401 when session is logged out.
+                async with http.ws_connect(ws_url) as ws:
+                    snap = json.loads(await ws.receive_str(timeout=5.0))
+                    assert snap["type"] == "snapshot"
+
+                    async with http.post(f"{bridge.base_url}/api/admin/auth/logout") as resp:
+                        assert resp.status == 200
+
+                    closed_msg = await ws.receive(timeout=5.0)
+                    assert closed_msg.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING,
+                        aiohttp.WSMsgType.CLOSED,
+                    )
+                    assert ws.close_code == 4401
+
+
+async def test_live_room_reassignment_persists_new_room_and_two_speakers_sink_isolation() -> None:
+    async with FakeHermesServer(token="hermes-tok") as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="hermes-tok",
+            admin_token="admin-tok",
+        )
+        engine = _ControllableVoiceEngine()
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, voice_engine=engine) as bridge:
+            headers = {"Authorization": "Bearer admin-tok"}
+            async with (
+                SimulatedRoomClient(bridge.base_url, "kitchen", device_id="spk-a") as spk_a,
+                SimulatedRoomClient(bridge.base_url, "study", device_id="spk-b") as spk_b,
+                aiohttp.ClientSession() as http,
+            ):
+                # 1. Reassign spk-a WHILE it is actively listening in kitchen -> must stay in office!
+                await spk_a.wake()
+                await spk_a.wait_for_state("listening", timeout_s=5.0)
+
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/devices/spk-a/room",
+                    headers=headers,
+                    json={"room_id": "office"},
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["device"]["room_id"] == "office"
+
+                await asyncio.sleep(0.05)
+                a_after = await _find_device(http, bridge.base_url, "spk-a", headers=headers)
+                assert a_after["room_id"] == "office"
+                assert a_after["state"] == "idle"
+
+                # Next wake from spk-a opens office (not kitchen!).
+                idx = len(spk_a.all_control_frames)
+                await spk_a.wake()
+                await spk_a.wait_for_state("listening", start_index=idx, timeout_s=5.0)
+                assert bridge.coordinator.active_room_id == "office"
+                await spk_a.hangup()
+                await spk_a.wait_for_state("idle", start_index=idx, timeout_s=5.0)
+
+                # 2. Move spk-b into office too, then wake spk-a -> call must bind to spk-a's sink!
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/devices/spk-b/room",
+                    headers=headers,
+                    json={"room_id": "office"},
+                ) as resp:
+                    assert resp.status == 200
+
+                a_idx = len(spk_a.all_control_frames)
+                await spk_a.wake()
+                await spk_a.wait_for_state("listening", start_index=a_idx, timeout_s=5.0)
+                assert bridge.coordinator._active_call is not None
+                assert bridge.coordinator._active_call.device_id == "spk-a"
+
+                # Disconnecting spk-b must NOT remove office while spk-a is still connected.
+                await spk_b.close()
+                await asyncio.sleep(0.05)
+                assert "office" in bridge.coordinator.connected_rooms
+
+
+async def test_offline_settings_replayed_on_reconnect_and_heartbeat_cannot_fake_sending() -> None:
+    clock = _ManualClock(2000.0)
+    registry = DeviceRegistry(stale_after_s=5.0, clock=clock)
+    engine = _ControllableVoiceEngine()
+
+    async with FakeHermesServer(token="hermes-tok") as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="hermes-tok",
+            admin_token="admin-tok",
+        )
+        async with BridgeServer(
+            cfg,
+            host="127.0.0.1",
+            port=0,
+            voice_engine=engine,
+            device_registry=registry,
+        ) as bridge:
+            headers = {"Authorization": "Bearer admin-tok"}
+            async with aiohttp.ClientSession() as http:
+                # Connect spk-1, send audio to cloud, then let audio go stale while sending only a heartbeat.
+                spk = SimulatedRoomClient(bridge.base_url, "kitchen", device_id="spk-1")
+                await spk.connect()
+                await spk.wake()
+                await spk.wait_for_state("listening", timeout_s=5.0)
+                await spk.send_audio(generate_pcm16_tone(40))
+                await _wait_for_device_match(
+                    http, bridge.base_url, "spk-1", lambda d: d["cloud_mic_state"] == "sending", headers=headers
+                )
+
+                # Advance past stale threshold without sending more audio, then send a heartbeat.
+                clock.advance(6.0)
+                await spk.send_control({"type": "heartbeat"})
+                await asyncio.sleep(0.05)
+                dev = await _find_device(http, bridge.base_url, "spk-1", headers=headers)
+                # Heartbeat refreshes liveness but MUST NOT revive "sending" without fresh cloud audio!
+                assert dev["cloud_mic_state"] == "not_sending"
+
+                # Disconnect, change room & volume while offline, then reconnect with old room URL.
+                await spk.close()
+                await _wait_for_device_match(
+                    http, bridge.base_url, "spk-1", lambda d: d["state"] == "offline", headers=headers
+                )
+
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/devices/spk-1/room",
+                    headers=headers,
+                    json={"room_id": "den"},
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["delivered"] is False
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/devices/spk-1/volume",
+                    headers=headers,
+                    json={"volume": 42},
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["delivered"] is False
+
+                spk2 = SimulatedRoomClient(bridge.base_url, "kitchen", device_id="spk-1")
+                await spk2.connect()
+                try:
+                    room_cmd = await spk2.wait_for_control(
+                        "admin_command",
+                        predicate=lambda f: f.get("command") == "assign_room",
+                        timeout_s=5.0,
+                    )
+                    vol_cmd = await spk2.wait_for_control(
+                        "admin_command",
+                        predicate=lambda f: f.get("command") == "set_volume",
+                        timeout_s=5.0,
+                    )
+                    assert room_cmd["room_id"] == "den"
+                    assert vol_cmd["volume"] == 42
+                    dev_reconnected = await _find_device(http, bridge.base_url, "spk-1", headers=headers)
+                    assert dev_reconnected["room_id"] == "den"
+                finally:
+                    await spk2.close()
+
+
+async def test_concurrent_diagnostics_and_non_finite_timeout_rejection() -> None:
+    async with FakeHermesServer(token="hermes-tok") as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="hermes-tok",
+            admin_token="admin-tok",
+        )
+        engine = _ControllableVoiceEngine()
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, voice_engine=engine) as bridge:
+            headers = {"Authorization": "Bearer admin-tok"}
+            async with aiohttp.ClientSession() as http:
+                # Two concurrent diagnostics requests on an initially disconnected HermesClient must both succeed.
+                r1, r2 = await asyncio.gather(
+                    http.get(f"{bridge.base_url}/api/admin/diagnostics", headers=headers),
+                    http.get(f"{bridge.base_url}/api/admin/diagnostics", headers=headers),
+                )
+                async with r1, r2:
+                    assert r1.status == 200
+                    assert r2.status == 200
+                    b1 = await r1.json()
+                    b2 = await r2.json()
+                    assert b1["ok"] is True
+                    assert b2["ok"] is True
+
+                # Non-finite / non-positive timeout values rejected cleanly.
+                async with http.patch(
+                    f"{bridge.base_url}/api/admin/settings/timeouts",
+                    headers={**headers, "Content-Type": "application/json"},
+                    data='{"silence_timeout_s": NaN}',
+                ) as resp:
+                    assert resp.status == 400
+                async with http.patch(
+                    f"{bridge.base_url}/api/admin/settings/timeouts",
+                    headers={**headers, "Content-Type": "application/json"},
+                    data='{"room_inactivity_timeout_s": Infinity}',
+                ) as resp:
+                    assert resp.status == 400
+

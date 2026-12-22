@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -68,6 +69,7 @@ class DeviceRecord:
     last_test_audio_at: float | None = None
     sink: RoomTransportSink | None = field(default=None, repr=False)
     command_seq: int = 0
+    pending_sync_commands: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
 
     def compute_cloud_mic_state(
         self,
@@ -81,7 +83,7 @@ class DeviceRecord:
         - Missing or stale telemetry reports ALWAYS yield ``"unknown"``
           (``"Cloud mic status unknown"``) until fresh data arrives.
         - Returns ``"sending"`` (``"Sending mic audio to cloud"``) ONLY when the bridge is
-          actively forwarding live microphone audio to GPT-Live AND telemetry is fresh.
+          actively forwarding live microphone audio to GPT-Live AND cloud audio evidence is fresh.
         - Returns ``"not_sending"`` (``"Not sending mic audio to cloud"``) otherwise (including
           while ``listening`` with local buffering or bridge-only audio).
         """
@@ -90,7 +92,13 @@ class DeviceRecord:
         if (now - self.last_report_at) > stale_after_s:
             return "unknown"
         if self.connected and self.bridge_sending_to_cloud:
-            return "sending"
+            if (
+                self.last_cloud_audio_at is not None
+                and (now - self.last_cloud_audio_at) <= stale_after_s
+            ):
+                return "sending"
+            # Heartbeats or stale audio alone must not keep claiming live cloud audio transmission.
+            return "not_sending"
         return "not_sending"
 
     def to_public_dict(self, *, now: float, stale_after_s: float) -> dict[str, Any]:
@@ -196,6 +204,25 @@ class DeviceRegistry:
             out.append(rec.to_public_dict(now=now, stale_after_s=self._stale_after_s))
         return out
 
+    def find_connected_device_for_room(
+        self,
+        room_id: str,
+        *,
+        exclude_sink: RoomTransportSink | None = None,
+    ) -> DeviceRecord | None:
+        """Return another connected paired device currently assigned to ``room_id`` if any."""
+        for rec in self._devices.values():
+            if (
+                rec.paired
+                and rec.connected
+                and rec.sink is not None
+                and not rec.sink.is_closed
+                and rec.room_id == room_id
+                and (exclude_sink is None or rec.sink is not exclude_sink)
+            ):
+                return rec
+        return None
+
     async def register_connection(
         self,
         device_id: str,
@@ -226,9 +253,10 @@ class DeviceRegistry:
         else:
             existing.sink = sink
             existing.connected = True
-            if display_name:
+            if display_name and existing.display_name == existing.device_id:
                 existing.display_name = display_name.strip() or existing.display_name
-            if room_id is not None:
+            # Preserve server-authoritative room assignment on reconnect if already set.
+            if room_id is not None and existing.room_id is None:
                 existing.room_id = room_id
             if paired:
                 existing.paired = True
@@ -237,6 +265,15 @@ class DeviceRegistry:
             if report_telemetry:
                 existing.last_report_at = now
             record = existing
+
+            # Replay any settings saved while the speaker was offline.
+            if record.pending_sync_commands:
+                pending = list(record.pending_sync_commands.items())
+                record.pending_sync_commands.clear()
+                for cmd_name, cmd_params in pending:
+                    delivered = await self._send_device_command(record, cmd_name, cmd_params)
+                    if not delivered:
+                        record.pending_sync_commands[cmd_name] = cmd_params
 
         await self._notify("device_updated", record)
         return record
@@ -366,11 +403,8 @@ class DeviceRegistry:
         now = self._clock()
         record.last_report_at = now
 
-        if isinstance(state, str) and state in ("idle", "listening", "thinking", "speaking", "offline"):
+        if isinstance(state, str) and state in ("idle", "listening", "thinking", "speaking"):
             record.state = state  # type: ignore[assignment]
-            if state == "offline":
-                record.connected = False
-                record.bridge_sending_to_cloud = False
         if isinstance(capture_mode, str) and capture_mode in (
             "idle",
             "local_buffering",
@@ -387,6 +421,7 @@ class DeviceRegistry:
         if (
             isinstance(wake_sensitivity, (int, float))
             and not isinstance(wake_sensitivity, bool)
+            and math.isfinite(float(wake_sensitivity))
             and 0.0 <= float(wake_sensitivity) <= 1.0
         ):
             record.wake_sensitivity = round(float(wake_sensitivity), 2)
@@ -494,11 +529,12 @@ class DeviceRegistry:
             raise ValueError("room_id must be non-empty")
         old_room_id = record.room_id
         record.room_id = cleaned_room
-        delivered = await self._send_device_command(
-            record,
-            "assign_room",
-            {"room_id": cleaned_room, "previous_room_id": old_room_id},
-        )
+        params = {"room_id": cleaned_room, "previous_room_id": old_room_id}
+        delivered = await self._send_device_command(record, "assign_room", params)
+        if delivered:
+            record.pending_sync_commands.pop("assign_room", None)
+        else:
+            record.pending_sync_commands["assign_room"] = params
         await self._notify("device_updated", record)
         return record, old_room_id, delivered
 
@@ -509,7 +545,12 @@ class DeviceRegistry:
         if isinstance(volume, bool) or not isinstance(volume, int) or not (0 <= volume <= 100):
             raise ValueError("volume must be an integer between 0 and 100")
         record.volume = volume
-        delivered = await self._send_device_command(record, "set_volume", {"volume": volume})
+        params = {"volume": volume}
+        delivered = await self._send_device_command(record, "set_volume", params)
+        if delivered:
+            record.pending_sync_commands.pop("set_volume", None)
+        else:
+            record.pending_sync_commands["set_volume"] = params
         await self._notify("device_updated", record)
         return record, delivered
 
@@ -535,14 +576,18 @@ class DeviceRegistry:
         if (
             isinstance(sensitivity, bool)
             or not isinstance(sensitivity, (int, float))
+            or not math.isfinite(float(sensitivity))
             or not (0.0 <= float(sensitivity) <= 1.0)
         ):
             raise ValueError("wake_sensitivity must be a number between 0.0 and 1.0")
         rounded = round(float(sensitivity), 2)
         record.wake_sensitivity = rounded
-        delivered = await self._send_device_command(
-            record, "set_wake_sensitivity", {"wake_sensitivity": rounded}
-        )
+        params = {"wake_sensitivity": rounded}
+        delivered = await self._send_device_command(record, "set_wake_sensitivity", params)
+        if delivered:
+            record.pending_sync_commands.pop("set_wake_sensitivity", None)
+        else:
+            record.pending_sync_commands["set_wake_sensitivity"] = params
         await self._notify("device_updated", record)
         return record, delivered
 

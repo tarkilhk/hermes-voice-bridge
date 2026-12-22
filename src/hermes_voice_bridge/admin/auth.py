@@ -7,6 +7,7 @@ import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from aiohttp import web
 
@@ -107,36 +108,58 @@ class AdminAuthManager:
         cleaned = value.strip()
         return cleaned or None
 
-    def is_authenticated(self, request: web.Request) -> bool:
-        """Return True iff ``request`` carries a valid admin Bearer token or session cookie."""
-        if not self._admin_token:
+    def verify_origin(self, request: web.Request) -> bool:
+        """Validate ``Origin`` header against ``request.host`` for browser cookie requests."""
+        origin = request.headers.get("Origin")
+        if not origin:
+            return True
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return False
+        expected_host = request.host.lower()
+        return parsed.netloc.lower() == expected_host
+
+    def authenticate_request(self, request: web.Request) -> tuple[bool, str | None]:
+        """Return ``(authenticated, cookie_session_id)`` for ``request``."""
+        if not self._admin_token:
+            return False, None
         bearer = self.extract_bearer_token(request)
         if bearer is not None and self.verify_token(bearer):
-            return True
+            return True, None
         cookie = request.cookies.get(ADMIN_COOKIE_NAME)
         if cookie is not None and self.verify_session(cookie):
-            return True
-        return False
+            return True, cookie
+        return False, None
 
-    def require_auth(self, request: web.Request) -> None:
-        """Raise ``401 Unauthorized`` with a safe JSON payload if ``request`` is unauthorized."""
-        if self.is_authenticated(request):
-            return
-        message = (
-            "Authentication required."
-            if self.is_configured
-            else "Admin access is disabled because ADMIN_TOKEN is not configured."
-        )
-        raise web.HTTPUnauthorized(
-            text=(
-                '{"ok":false,"error":"unauthorized","message":"'
-                + message.replace('"', '\\"')
-                + '"}'
-            ),
-            content_type="application/json",
-            headers={"WWW-Authenticate": 'Bearer realm="Hermes Voice Bridge Admin"'},
-        )
+    def is_authenticated(self, request: web.Request) -> bool:
+        """Return True iff ``request`` carries a valid admin Bearer token or session cookie."""
+        ok, _ = self.authenticate_request(request)
+        return ok
+
+    def require_auth(self, request: web.Request, *, check_origin: bool = False) -> str | None:
+        """Validate auth (and optional ``Origin`` for cookie requests); return session_id if cookie-backed."""
+        ok, session_id = self.authenticate_request(request)
+        if not ok:
+            message = (
+                "Authentication required."
+                if self.is_configured
+                else "Admin access is disabled because ADMIN_TOKEN is not configured."
+            )
+            raise web.HTTPUnauthorized(
+                text=(
+                    '{"ok":false,"error":"unauthorized","message":"'
+                    + message.replace('"', '\\"')
+                    + '"}'
+                ),
+                content_type="application/json",
+                headers={"WWW-Authenticate": 'Bearer realm="Hermes Voice Bridge Admin"'},
+            )
+        if check_origin and session_id is not None and not self.verify_origin(request):
+            raise web.HTTPForbidden(
+                text='{"ok":false,"error":"origin_mismatch","message":"Request origin is not allowed."}',
+                content_type="application/json",
+            )
+        return session_id
 
     def set_session_cookie(
         self,

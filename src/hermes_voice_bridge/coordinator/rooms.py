@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 import time
@@ -291,7 +292,12 @@ class RoomCoordinator:
 
     def set_inactivity_timeout_s(self, value: float) -> float:
         """Update the Room conversation inactivity window at runtime."""
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) <= 0
+        ):
             raise ValueError(f"inactivity_timeout_s must be positive, got {value!r}")
         self._inactivity_timeout_s = float(value)
         return self._inactivity_timeout_s
