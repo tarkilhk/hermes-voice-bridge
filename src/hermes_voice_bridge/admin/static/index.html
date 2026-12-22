@@ -10,267 +10,472 @@
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <header class="masthead">
-    <svg class="masthead-waves" viewBox="0 0 1200 120" preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient id="masthead-sound" x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="#7CBBFA" stop-opacity="0" />
-          <stop offset="38%" stop-color="#7CBBFA" stop-opacity="0.45" />
-          <stop offset="56%" stop-color="#7CBBFA" stop-opacity="0.06" />
-          <stop offset="82%" stop-color="#58E9CE" stop-opacity="0.06" />
-          <stop offset="100%" stop-color="#58E9CE" stop-opacity="0.42" />
-        </linearGradient>
-      </defs>
-      <g fill="none" stroke="url(#masthead-sound)" stroke-width="1.4">
-        <path d="M360 66 C480 66 510 10 620 26 S800 112 930 92 S1100 16 1220 34" />
-        <path d="M360 72 C480 72 510 18 620 36 S800 118 930 98 S1100 26 1220 44" />
-        <path d="M360 78 C480 78 510 26 620 46 S800 124 930 104 S1100 36 1220 54" />
-        <path d="M360 84 C480 84 510 34 620 56 S800 130 930 110 S1100 46 1220 64" />
-        <path d="M360 90 C480 90 510 42 620 66 S800 136 930 116 S1100 56 1220 74" />
-      </g>
-    </svg>
+  <!-- Unauthenticated Split-Screen Entry -->
+  <div id="auth-shell" class="auth-shell">
+    <aside class="auth-stage" aria-hidden="true">
+      <svg class="auth-waves" viewBox="0 0 800 900" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="auth-wave-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#7CBBFA" stop-opacity="0.06" />
+            <stop offset="45%" stop-color="#7CBBFA" stop-opacity="0.34" />
+            <stop offset="100%" stop-color="#58E9CE" stop-opacity="0.28" />
+          </linearGradient>
+        </defs>
+        <g fill="none" stroke="url(#auth-wave-grad)" stroke-width="1.4">
+          <path d="M-40 610 C120 560 220 420 380 450 S640 620 840 520" />
+          <path d="M-40 632 C120 582 220 442 380 472 S640 642 840 542" />
+          <path d="M-40 654 C120 604 220 464 380 494 S640 664 840 564" />
+          <path d="M-40 676 C120 626 220 486 380 516 S640 686 840 586" />
+          <path d="M-40 698 C120 648 220 508 380 538 S640 708 840 608" />
+          <path d="M-40 720 C120 670 220 530 380 560 S640 730 840 630" />
+          <path d="M-40 742 C120 692 220 552 380 582 S640 752 840 652" />
+        </g>
+      </svg>
 
-    <div class="masthead-inner">
-      <div class="brand-lockup">
-        <img src="/admin/static/icon.svg" alt="" width="48" height="48" class="brand-icon" />
-        <div>
-          <p class="brand-title">Hermes Voice Bridge</p>
-          <p class="brand-subtitle">Room console</p>
+      <div class="auth-stage-inner">
+        <div class="auth-brand-row">
+          <img src="/admin/static/icon.svg" alt="" width="64" height="64" class="brand-icon" />
+          <span class="auth-stage-eyebrow"><span class="aurora-dot" aria-hidden="true"></span>Local bridge</span>
         </div>
+        <div class="auth-stage-copy">
+          <p class="auth-brand-name">Hermes Voice Bridge</p>
+          <p class="auth-brand-tagline">Hands-free room speakers, bridged locally to Hermes.</p>
+        </div>
+        <dl class="auth-pillars">
+          <div>
+            <dt>Local-first privacy</dt>
+            <dd>Cloud microphone status is always reported separately from speaker state.</dd>
+          </div>
+          <div>
+            <dt>Subscription voice only</dt>
+            <dd>Fail-closed GPT-Live voice without API fallback or stored audio.</dd>
+          </div>
+        </dl>
+      </div>
+    </aside>
+
+    <main id="auth-main" class="auth-pane">
+      <div class="auth-pane-top">
+        <div class="auth-mobile-brand">
+          <img src="/admin/static/icon.svg" alt="" width="36" height="36" class="brand-icon" />
+          <span class="auth-mobile-title">Hermes Voice Bridge</span>
+        </div>
+        <button type="button" id="auth-theme-toggle" class="btn btn-quiet auth-theme-btn">Dark theme</button>
       </div>
 
-      <div class="masthead-actions">
-        <span id="live-status" class="live-indicator live-connecting hidden" role="status" aria-live="polite">
-          <span class="live-dot" aria-hidden="true"></span>
-          <span id="live-status-text">Connecting</span>
-        </span>
-        <button type="button" id="theme-toggle" class="btn btn-masthead">Dark theme</button>
-        <button type="button" id="signout-btn" class="btn btn-masthead hidden">Sign out</button>
+      <div class="auth-form-wrap">
+        <section id="auth-loading" class="stack-sm" aria-live="polite">
+          <h1 class="room-heading">Connecting</h1>
+          <p class="detail-text">Checking your local console session…</p>
+        </section>
+
+        <section id="login-view" class="stack-lg hidden" aria-labelledby="login-heading">
+          <div class="stack-sm">
+            <h1 id="login-heading" class="room-heading">Room console</h1>
+            <p class="detail-text">Enter your admin token to manage rooms, speakers, and bridge status.</p>
+          </div>
+
+          <form id="login-form" method="post" class="stack-md" novalidate>
+            <div class="field-group">
+              <label for="admin-token-input" class="field-label">Admin token</label>
+              <div class="token-field">
+                <input
+                  id="admin-token-input"
+                  type="password"
+                  autocomplete="current-password"
+                  required
+                  class="token-input mono"
+                  placeholder="Paste ADMIN_TOKEN"
+                />
+                <button
+                  type="button"
+                  id="toggle-token-vis"
+                  class="token-vis-btn"
+                  aria-pressed="false"
+                >Show</button>
+              </div>
+            </div>
+            <p id="login-error" class="inline-alert alert-fault hidden" role="alert"></p>
+            <div class="action-row">
+              <button type="submit" id="login-submit" class="btn btn-primary btn-wide" disabled>Sign in</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <p class="auth-footnote detail-text">Protected local access · No credentials leave the bridge</p>
+    </main>
+  </div>
+
+  <!-- Authenticated Console Workspace -->
+  <div id="console-shell" class="console-shell hidden">
+    <header class="masthead">
+      <svg class="masthead-waves" viewBox="0 0 1200 96" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="masthead-sound" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#7CBBFA" stop-opacity="0" />
+            <stop offset="40%" stop-color="#7CBBFA" stop-opacity="0.38" />
+            <stop offset="68%" stop-color="#7CBBFA" stop-opacity="0.06" />
+            <stop offset="100%" stop-color="#58E9CE" stop-opacity="0.34" />
+          </linearGradient>
+        </defs>
+        <g fill="none" stroke="url(#masthead-sound)" stroke-width="1.3">
+          <path d="M420 56 C520 56 560 12 660 24 S840 86 960 70 S1120 18 1220 30" />
+          <path d="M420 64 C520 64 560 22 660 34 S840 94 960 78 S1120 28 1220 40" />
+          <path d="M420 72 C520 72 560 32 660 44 S840 102 960 86 S1120 38 1220 50" />
+        </g>
+      </svg>
+
+      <div class="masthead-inner">
+        <div class="brand-lockup">
+          <img src="/admin/static/icon.svg" alt="" width="40" height="40" class="brand-icon" />
+          <div>
+            <p class="brand-title">Hermes Voice Bridge</p>
+            <p class="brand-subtitle">Room console</p>
+          </div>
+        </div>
+
+        <div class="masthead-actions">
+          <span id="live-status" class="live-indicator live-connecting" role="status" aria-live="polite">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-status-text">Connecting</span>
+          </span>
+          <button type="button" id="theme-toggle" class="btn btn-masthead">Dark theme</button>
+          <button type="button" id="signout-btn" class="btn btn-masthead">Sign out</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Persistent At-a-Glance System Telemetry Strip -->
+    <div class="telemetry-strip" role="region" aria-label="Bridge status summary">
+      <div class="telemetry-inner">
+        <div class="telemetry-metrics">
+          <div class="telemetry-item">
+            <span class="telemetry-key">Hermes Gateway</span>
+            <span class="telemetry-val" data-strip-status="hermes">Not checked</span>
+          </div>
+          <span class="telemetry-sep" aria-hidden="true"></span>
+          <div class="telemetry-item">
+            <span class="telemetry-key">GPT-Live Voice</span>
+            <span class="telemetry-val" data-strip-status="gpt_live">Not checked</span>
+          </div>
+          <span class="telemetry-sep" aria-hidden="true"></span>
+          <div class="telemetry-item">
+            <span class="telemetry-key">Cloud mic</span>
+            <span id="strip-cloud-summary" class="telemetry-val">None sending</span>
+          </div>
+        </div>
+        <div class="telemetry-actions">
+          <button type="button" id="check-connections-btn" class="btn btn-quiet">Check connections</button>
+          <button type="button" id="refresh-all-btn" class="btn btn-quiet">Refresh status</button>
+        </div>
       </div>
     </div>
-  </header>
 
-  <main id="main-content" class="page-shell">
-    <section id="auth-loading" class="panel login-panel" aria-live="polite">
-      <h1 class="section-heading">Checking session</h1>
-      <p class="detail-text">Connecting to the local bridge…</p>
-    </section>
-
-    <section id="login-view" class="panel login-panel hidden" aria-labelledby="login-heading">
-      <div class="stack-sm">
-        <h1 id="login-heading" class="room-heading">Sign in</h1>
-        <p class="detail-text">Enter your admin token to access the room console.</p>
-      </div>
-
-      <form id="login-form" method="post" class="stack-md" novalidate>
-        <div class="field-group">
-          <label for="admin-token-input" class="field-label">Admin token</label>
-          <input
-            id="admin-token-input"
-            type="password"
-            autocomplete="current-password"
-            required
-            class="text-input"
-            placeholder="Enter ADMIN_TOKEN"
-          />
-        </div>
-        <p id="login-error" class="inline-alert alert-fault hidden" role="alert"></p>
-        <div class="action-row">
-          <button type="submit" id="login-submit" class="btn btn-primary" disabled>Sign in</button>
-        </div>
-      </form>
-    </section>
-
-    <div id="admin-console" class="console-stack hidden">
+    <main id="main-content" class="workspace-shell">
       <div id="global-feedback" class="inline-alert hidden" role="status" aria-live="polite"></div>
 
-      <section class="section-block" aria-labelledby="rooms-heading">
-        <div class="section-header">
-          <h1 id="rooms-heading" class="section-heading" tabindex="-1">Room status</h1>
-          <button type="button" id="refresh-all-btn" class="btn btn-secondary">Refresh status</button>
-        </div>
-
-        <div id="rooms-grid" class="rooms-grid"></div>
-        <div id="rooms-empty" class="panel empty-state hidden">
-          <p class="detail-text">No paired speakers connected yet. Connect a room client or pair a discovered speaker below.</p>
-        </div>
-      </section>
-
-      <section id="device-drawer" class="panel drawer-panel hidden" aria-labelledby="drawer-heading">
-        <div class="section-header">
-          <div class="stack-xs">
-            <h2 id="drawer-heading" class="section-heading" tabindex="-1">Device details</h2>
-            <p id="drawer-subtitle" class="detail-text mono"></p>
+      <div class="workspace-grid">
+        <!-- Primary Stage: Rooms & Speakers -->
+        <section class="rooms-stage" aria-labelledby="rooms-heading">
+          <div class="stage-header">
+            <div class="stage-title-group">
+              <h1 id="rooms-heading" class="section-heading" tabindex="-1">Rooms</h1>
+              <span id="rooms-count" class="mono count-pill">0 paired</span>
+            </div>
           </div>
-          <button type="button" id="close-drawer-btn" class="btn btn-secondary">Close details</button>
+
+          <div id="rooms-grid" class="rooms-grid"></div>
+
+          <!-- Architectural Empty State when no speakers are paired/connected -->
+          <div id="rooms-empty" class="empty-stage hidden">
+            <div class="empty-schematic" aria-hidden="true">
+              <svg class="schematic-svg" viewBox="0 0 680 128" fill="none">
+                <defs>
+                  <pattern id="empty-mesh" width="6" height="6" patternUnits="userSpaceOnUse">
+                    <circle cx="3" cy="3" r="1.4" fill="#71879A" />
+                  </pattern>
+                </defs>
+                <!-- Node 1: Room Speaker -->
+                <g transform="translate(20 20)">
+                  <rect x="0" y="0" width="168" height="88" rx="12" class="schem-box" />
+                  <g transform="translate(18 20)" class="schem-stroke" stroke-width="2.2">
+                    <rect x="0" y="0" width="34" height="44" rx="10" />
+                    <path d="M12 8H22" stroke-linecap="round" />
+                    <rect x="4" y="13" width="26" height="26" rx="6" fill="url(#empty-mesh)" stroke="none" />
+                  </g>
+                  <text x="64" y="40" class="schem-title">Room speaker</text>
+                  <text x="64" y="59" class="schem-sub">Local wake word</text>
+                </g>
+                <!-- Connector 1 -->
+                <g class="schem-link">
+                  <line x1="196" y1="64" x2="246" y2="64" stroke-dasharray="4 4" stroke-width="1.6" />
+                  <path d="M240 59L247 64L240 69" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  <text x="221" y="52" text-anchor="middle" class="schem-tag">LAN</text>
+                </g>
+                <!-- Node 2: Voice Bridge -->
+                <g transform="translate(256 20)">
+                  <rect x="0" y="0" width="168" height="88" rx="12" class="schem-box schem-box-accent" />
+                  <circle cx="28" cy="44" r="10" class="schem-voice-ring" stroke-width="2.2" />
+                  <circle cx="28" cy="44" r="3.5" class="schem-voice-dot" />
+                  <text x="48" y="40" class="schem-title">Voice bridge</text>
+                  <text x="48" y="59" class="schem-sub">Owns live voice</text>
+                </g>
+                <!-- Connector 2 -->
+                <g class="schem-link">
+                  <line x1="432" y1="64" x2="482" y2="64" stroke-dasharray="4 4" stroke-width="1.6" />
+                  <path d="M476 59L483 64L476 69" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  <text x="457" y="52" text-anchor="middle" class="schem-tag">WS / RTC</text>
+                </g>
+                <!-- Node 3: Hermes & GPT-Live -->
+                <g transform="translate(492 20)">
+                  <rect x="0" y="0" width="168" height="88" rx="12" class="schem-box" />
+                  <path d="M20 44H24L28 34L32 54L36 40L40 44H44" class="schem-stroke" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                  <text x="54" y="40" class="schem-title">Hermes + Live</text>
+                  <text x="54" y="59" class="schem-sub">Tools &amp; speech</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="empty-body">
+              <div class="empty-copy">
+                <h2 class="section-heading">Ready for your first room speaker</h2>
+                <p class="detail-text">
+                  No networked speakers are paired yet. Test the live bridge right now using the temporary browser simulator at <a class="inline-link mono" href="/">/</a>, or register a simulated speaker to preview room controls.
+                </p>
+              </div>
+              <div class="action-row">
+                <a class="btn btn-primary" href="/">Open voice simulator</a>
+                <button type="button" id="empty-sim-trigger" class="btn btn-secondary">Register simulated speaker</button>
+              </div>
+            </div>
+
+            <dl class="empty-specs">
+              <div>
+                <dt>Local wake word</dt>
+                <dd>Idle rooms stay strictly on-device until woken.</dd>
+              </div>
+              <div>
+                <dt>Zero stored audio</dt>
+                <dd>Live audio is never archived on the bridge.</dd>
+              </div>
+              <div>
+                <dt>Subscription only</dt>
+                <dd>Fails closed without paid API fallback.</dd>
+              </div>
+            </dl>
+          </div>
+        </section>
+
+        <!-- Secondary Utility Rail: Diagnostics detail, Discovered speakers, Timeouts -->
+        <aside class="utility-rail" aria-label="Bridge controls and onboarding">
+          <!-- Connection Diagnostics Detail -->
+          <section class="rail-section" aria-labelledby="diagnostics-heading">
+            <h2 id="diagnostics-heading" class="rail-heading">Bridge connections</h2>
+            <p id="diagnostics-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+            <div class="diag-list">
+              <div id="diag-hermes" class="diag-row">
+                <div class="diag-row-top">
+                  <span class="diag-name">Hermes Gateway</span>
+                  <span class="status-label mono" data-diag-badge="hermes">Not checked</span>
+                </div>
+                <p class="detail-text diag-summary" data-diag-summary="hermes">Run a connection check to verify reachability.</p>
+              </div>
+              <hr class="hairline" />
+              <div id="diag-gpt-live" class="diag-row">
+                <div class="diag-row-top">
+                  <span class="diag-name">GPT-Live Voice</span>
+                  <span class="status-label mono" data-diag-badge="gpt_live">Not checked</span>
+                </div>
+                <p class="detail-text diag-summary" data-diag-summary="gpt_live">Run a connection check to verify subscription readiness.</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Discovered Speakers & Pairing -->
+          <section class="rail-section" aria-labelledby="discovered-heading">
+            <h2 id="discovered-heading" class="rail-heading">Discovered speakers</h2>
+            <p id="discovered-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+            <div id="discovered-list" class="stack-sm"></div>
+            <p id="discovered-empty" class="detail-text">No unpaired speakers on the local network right now.</p>
+
+            <details id="sim-details" class="sim-details">
+              <summary class="sim-summary">Register simulated speaker</summary>
+              <form id="discover-sim-form" class="stack-sm sim-form">
+                <div class="field-group">
+                  <label for="sim-device-id" class="field-label">Device ID</label>
+                  <input id="sim-device-id" type="text" required class="text-input mono" placeholder="speaker-hallway" />
+                </div>
+                <div class="field-group">
+                  <label for="sim-device-name" class="field-label">Display name</label>
+                  <input id="sim-device-name" type="text" class="text-input" placeholder="Hallway speaker" />
+                </div>
+                <div class="action-row">
+                  <button type="submit" class="btn btn-secondary">Discover speaker</button>
+                </div>
+              </form>
+            </details>
+          </section>
+
+          <!-- Independent Voice & Conversation Timeouts -->
+          <section class="rail-section" aria-labelledby="timeouts-heading">
+            <h2 id="timeouts-heading" class="rail-heading">Timeouts</h2>
+
+            <form id="timeouts-form" class="stack-md">
+              <div class="field-group">
+                <div class="label-with-unit">
+                  <label for="silence-timeout-input" class="field-label">Live voice silence</label>
+                  <span class="mono unit-hint">seconds</span>
+                </div>
+                <div class="preset-row" role="group" aria-label="Live voice silence presets">
+                  <button type="button" class="preset-chip mono" data-silence-preset="10">10s</button>
+                  <button type="button" class="preset-chip mono" data-silence-preset="15">15s</button>
+                  <button type="button" class="preset-chip mono" data-silence-preset="30">30s</button>
+                  <button type="button" class="preset-chip mono" data-silence-preset="60">60s</button>
+                </div>
+                <div class="custom-timeout-row">
+                  <span class="detail-text custom-timeout-label">Custom value</span>
+                  <input
+                    id="silence-timeout-input"
+                    type="number"
+                    min="1"
+                    step="1"
+                    required
+                    class="text-input mono compact-input"
+                  />
+                </div>
+                <p class="detail-text rail-hint">
+                  Closes the live voice connection after silence while keeping the room conversation resumable.
+                </p>
+              </div>
+
+              <hr class="hairline" />
+
+              <div class="field-group">
+                <div class="label-with-unit">
+                  <label for="inactivity-timeout-input" class="field-label">Room conversation window</label>
+                  <span id="inactivity-minutes-readout" class="mono unit-hint">30 min</span>
+                </div>
+                <div class="preset-row" role="group" aria-label="Room inactivity presets">
+                  <button type="button" class="preset-chip mono" data-inactivity-preset="900">15m</button>
+                  <button type="button" class="preset-chip mono" data-inactivity-preset="1800">30m</button>
+                  <button type="button" class="preset-chip mono" data-inactivity-preset="3600">1h</button>
+                  <button type="button" class="preset-chip mono" data-inactivity-preset="7200">2h</button>
+                </div>
+                <div class="custom-timeout-row">
+                  <span class="detail-text custom-timeout-label">Custom (sec)</span>
+                  <input
+                    id="inactivity-timeout-input"
+                    type="number"
+                    min="1"
+                    step="1"
+                    required
+                    class="text-input mono compact-input"
+                  />
+                </div>
+                <p class="detail-text rail-hint">
+                  Starts a fresh Hermes conversation on the next normal wake after inactivity.
+                </p>
+              </div>
+
+              <div class="action-row">
+                <button type="submit" class="btn btn-primary btn-wide">Save timeouts</button>
+              </div>
+              <p id="timeouts-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+            </form>
+          </section>
+        </aside>
+      </div>
+    </main>
+
+    <!-- Slide-Over Device Inspector Drawer -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+    <aside
+      id="device-drawer"
+      class="inspector-drawer hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="drawer-heading"
+    >
+      <div class="inspector-header">
+        <div class="stack-xs">
+          <h2 id="drawer-heading" class="section-heading" tabindex="-1">Device details</h2>
+          <p id="drawer-subtitle" class="detail-text mono"></p>
+        </div>
+        <button type="button" id="close-drawer-btn" class="btn btn-quiet">Close details</button>
+      </div>
+
+      <div class="inspector-body">
+        <div id="drawer-live-summary" class="inspector-status-block">
+          <div class="inspector-status-row">
+            <span class="detail-text">Activity</span>
+            <span id="drawer-activity-val" class="inspector-strong">Idle</span>
+          </div>
+          <div class="inspector-status-row">
+            <span class="detail-text">Cloud mic</span>
+            <span id="drawer-cloud-val" class="inspector-strong">Not sending mic audio to cloud</span>
+          </div>
         </div>
 
         <p id="drawer-offline-note" class="inline-alert alert-fault hidden" role="status">
           Speaker is offline. Reconnect it to play test audio or confirm live setting updates.
         </p>
 
-        <div class="drawer-grid">
-          <form id="assign-room-form" class="control-card">
+        <p id="drawer-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+
+        <hr class="hairline" />
+
+        <form id="assign-room-form" class="inspector-group">
+          <div class="stack-xs">
             <h3 class="control-title">Room assignment</h3>
             <p class="detail-text">Move only this speaker to another room.</p>
-            <div class="field-group">
-              <label for="drawer-room-input" class="field-label">Room name</label>
-              <input id="drawer-room-input" type="text" required class="text-input" placeholder="e.g. Kitchen" />
-            </div>
-            <div class="action-row">
-              <button type="submit" class="btn btn-primary">Assign room</button>
-            </div>
-          </form>
-
-          <form id="volume-form" class="control-card">
-            <h3 class="control-title">Speaker volume</h3>
-            <p class="detail-text">Adjust output volume for this speaker only.</p>
-            <div class="range-row">
-              <label for="drawer-volume-input" class="field-label">Volume</label>
-              <output id="drawer-volume-value" for="drawer-volume-input" class="mono metric-value">70%</output>
-            </div>
-            <input id="drawer-volume-input" type="range" min="0" max="100" step="1" value="70" class="range-input" />
-            <div class="action-row">
-              <button type="submit" class="btn btn-primary">Save volume</button>
-              <button type="button" id="play-test-audio-btn" class="btn btn-secondary">Play test audio</button>
-            </div>
-          </form>
-
-          <form id="sensitivity-form" class="control-card">
-            <h3 class="control-title">Wake-word sensitivity</h3>
-            <p class="detail-text">Tune local wake-word detection for this speaker only.</p>
-            <div class="range-row">
-              <label for="drawer-sensitivity-input" class="field-label">Sensitivity</label>
-              <output id="drawer-sensitivity-value" for="drawer-sensitivity-input" class="mono metric-value">0.50</output>
-            </div>
-            <input id="drawer-sensitivity-input" type="range" min="0" max="1" step="0.05" value="0.5" class="range-input" />
-            <div class="action-row">
-              <button type="submit" class="btn btn-primary">Save sensitivity</button>
-            </div>
-          </form>
-        </div>
-
-        <p id="drawer-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-      </section>
-
-      <section class="section-block" aria-labelledby="discovered-heading">
-        <div class="section-header">
-          <div class="stack-xs">
-            <h2 id="discovered-heading" class="section-heading">Discovered speakers</h2>
-            <p class="detail-text">Pair speakers on the local network and assign them to a room.</p>
           </div>
-        </div>
-
-        <p id="discovered-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-        <div id="discovered-list" class="stack-md"></div>
-        <div id="discovered-empty" class="panel empty-state">
-          <p class="detail-text">No unpaired speakers discovered right now.</p>
-        </div>
-
-        <details class="panel sim-details">
-          <summary class="sim-summary">Register a simulated speaker</summary>
-          <form id="discover-sim-form" class="discover-form">
-            <div class="inline-form-row">
-              <div class="field-group">
-                <label for="sim-device-id" class="field-label">Device ID</label>
-                <input id="sim-device-id" type="text" required class="text-input" placeholder="speaker-hallway" />
-              </div>
-              <div class="field-group">
-                <label for="sim-device-name" class="field-label">Display name</label>
-                <input id="sim-device-name" type="text" class="text-input" placeholder="Hallway speaker" />
-              </div>
-              <button type="submit" class="btn btn-secondary">Discover speaker</button>
-            </div>
-          </form>
-        </details>
-      </section>
-
-      <section class="section-block" aria-labelledby="diagnostics-heading">
-        <div class="section-header">
-          <div class="stack-xs">
-            <h2 id="diagnostics-heading" class="section-heading">Bridge connections</h2>
-            <p class="detail-text">Hermes Gateway and ChatGPT subscription GPT-Live voice are checked independently.</p>
+          <div class="field-group">
+            <label for="drawer-room-input" class="field-label">Room name</label>
+            <input id="drawer-room-input" type="text" required class="text-input" placeholder="e.g. Kitchen" />
           </div>
-          <button type="button" id="check-connections-btn" class="btn btn-primary">Check connections</button>
-        </div>
-
-        <p id="diagnostics-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-
-        <div id="diagnostics-grid" class="diagnostics-grid">
-          <article id="diag-hermes" class="panel diag-card">
-            <div class="diag-top">
-              <h3 class="control-title">Hermes Gateway</h3>
-              <span class="status-label" data-diag-badge="hermes">Not checked</span>
-            </div>
-            <hr class="card-rule" />
-            <p class="detail-text" data-diag-summary="hermes">Run a connection check to verify Hermes Gateway reachability.</p>
-            <p class="mono detail-text" data-diag-latency="hermes"></p>
-          </article>
-
-          <article id="diag-gpt-live" class="panel diag-card">
-            <div class="diag-top">
-              <h3 class="control-title">GPT-Live Voice</h3>
-              <span class="status-label" data-diag-badge="gpt_live">Not checked</span>
-            </div>
-            <hr class="card-rule" />
-            <p class="detail-text" data-diag-summary="gpt_live">Run a connection check to verify ChatGPT subscription voice readiness.</p>
-            <p class="mono detail-text" data-diag-latency="gpt_live"></p>
-          </article>
-        </div>
-      </section>
-
-      <section class="section-block" aria-labelledby="timeouts-heading">
-        <div class="section-header">
-          <div class="stack-xs">
-            <h2 id="timeouts-heading" class="section-heading">Timeouts</h2>
-            <p class="detail-text">
-              Adjust the live voice silence timer independently from the room conversation inactivity window.
-            </p>
-          </div>
-        </div>
-
-        <form id="timeouts-form" class="panel stack-md">
-          <div class="timeouts-grid">
-            <div class="field-group">
-              <label for="silence-timeout-input" class="field-label">Live voice silence timeout (seconds)</label>
-              <input
-                id="silence-timeout-input"
-                type="number"
-                min="1"
-                step="1"
-                required
-                class="text-input mono"
-              />
-              <p class="detail-text">
-                Closes the live voice connection after silence while leaving the room conversation available to resume.
-              </p>
-            </div>
-
-            <div class="field-group">
-              <label for="inactivity-timeout-input" class="field-label">Room conversation inactivity window (seconds)</label>
-              <input
-                id="inactivity-timeout-input"
-                type="number"
-                min="1"
-                step="1"
-                required
-                class="text-input mono"
-              />
-              <p class="detail-text">
-                Starts a fresh Hermes conversation on the next normal wake after inactivity
-                (<span id="inactivity-minutes-readout" class="mono">30 min</span>).
-              </p>
-            </div>
-          </div>
-
           <div class="action-row">
-            <button type="submit" class="btn btn-primary">Save timeouts</button>
+            <button type="submit" class="btn btn-primary">Assign room</button>
           </div>
-          <p id="timeouts-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
         </form>
-      </section>
-    </div>
-  </main>
+
+        <hr class="hairline" />
+
+        <form id="volume-form" class="inspector-group">
+          <div class="stack-xs">
+            <h3 class="control-title">Speaker volume</h3>
+            <p class="detail-text">Adjust output volume or chime this speaker only.</p>
+          </div>
+          <div class="range-row">
+            <label for="drawer-volume-input" class="field-label">Output level</label>
+            <output id="drawer-volume-value" for="drawer-volume-input" class="mono metric-value">70%</output>
+          </div>
+          <input id="drawer-volume-input" type="range" min="0" max="100" step="1" value="70" class="range-input" />
+          <div class="action-row">
+            <button type="submit" class="btn btn-primary">Save volume</button>
+            <button type="button" id="play-test-audio-btn" class="btn btn-secondary">Play test audio</button>
+          </div>
+        </form>
+
+        <hr class="hairline" />
+
+        <form id="sensitivity-form" class="inspector-group">
+          <div class="stack-xs">
+            <h3 class="control-title">Wake-word sensitivity</h3>
+            <p class="detail-text">Tune local wake detection for this speaker only.</p>
+          </div>
+          <div class="range-row">
+            <label for="drawer-sensitivity-input" class="field-label">Sensitivity</label>
+            <output id="drawer-sensitivity-value" for="drawer-sensitivity-input" class="mono metric-value">0.50</output>
+          </div>
+          <input id="drawer-sensitivity-input" type="range" min="0" max="1" step="0.05" value="0.5" class="range-input" />
+          <div class="action-row">
+            <button type="submit" class="btn btn-primary">Save sensitivity</button>
+          </div>
+        </form>
+      </div>
+    </aside>
+  </div>
 
   <script src="/admin/static/app.js" defer></script>
 </body>
