@@ -1,0 +1,253 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1600" width="1200" height="1600" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Hermes Voice Bridge room console design guide</title>
+  <desc id="desc">Airpost Aurora Gold and proposed UI examples. The Kitchen speaker is listening in both examples. It buffers locally in the light example and sends microphone audio to the cloud in the dark example. Show transmission separately, including unknown status. Five labelled activity and availability icons, theme swatches, type sizes, spacing and keyboard focus follow. DESIGN.md lists the values in text.</desc>
+  <defs>
+    <style>
+      text {font-family: Arial, 'Liberation Sans', sans-serif; font-size: 22px; fill: #102438}
+      .display {font-size: 90px; font-weight: 700; letter-spacing: -3px}
+      .h {font-size: 34px; font-weight: 700; letter-spacing: -0.8px}
+      .room {font-size: 32px; font-weight: 700; letter-spacing: -0.6px}
+      .b {font-weight: 700}
+      .small {font-size: 20px}
+      .mono {font-family: 'Liberation Mono', Consolas, monospace; font-size: 19px}
+      .white {fill: #FFFFFF} .dim {fill: #486175} .mist {fill: #B8CDDF}
+      .teal {fill: #006D60} .mint {fill: #58E9CE} .amber {fill: #FFCC66}
+      .line {fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 3}
+      .rule {fill: none; stroke: #C3D3DF; stroke-width: 1.5}
+      .center {text-anchor: middle} .end {text-anchor: end}
+    </style>
+    <linearGradient id="sound">
+      <stop stop-color="#7CBBFA" stop-opacity="0"/>
+      <stop offset="0.34" stop-color="#7CBBFA" stop-opacity="0.65"/>
+      <stop offset="0.49" stop-color="#7CBBFA" stop-opacity="0"/>
+      <stop offset="0.84" stop-color="#58E9CE" stop-opacity="0"/>
+      <stop offset="1" stop-color="#58E9CE" stop-opacity="0.55"/>
+    </linearGradient>
+    <pattern id="mesh" width="7" height="7" patternUnits="userSpaceOnUse">
+      <circle cx="3.5" cy="3.5" r="1.7" fill="#71879A"/>
+    </pattern>
+    <g id="speaker" stroke="currentColor" stroke-width="3" fill="none">
+      <rect x="0" y="0" width="56" height="70" rx="17"/>
+      <path d="M20 12H36" stroke-linecap="round"/>
+      <rect x="6" y="20" width="44" height="43" rx="10" fill="url(#mesh)" stroke="none"/>
+    </g>
+    <path id="listen" d="M-16 -4V4 M-8 -11V11 M0 -18V18 M8 -8V8 M16 -3V3"/>
+    <path id="cloud" d="M-10 8a7 7 0 0 1 -1 -14a10 10 0 0 1 19 -1a7.5 7.5 0 0 1 1 15"/>
+  </defs>
+  <rect width="1200" height="1600" fill="#FFFFFF"/>
+  <g id="masthead">
+    <rect width="1200" height="276" fill="#102438"/>
+    <g fill="none" stroke="url(#sound)" stroke-width="1.8" aria-hidden="true">
+      <path d="M591 143 C670 143 670 12 747 36 S856 262 954 230 S1112 23 1210 55" />
+      <path d="M591 145 C670 145 670 17 747 44 S856 266 954 234 S1112 32 1210 64" />
+      <path d="M591 147 C670 147 670 22 747 52 S856 270 954 238 S1112 41 1210 73" />
+      <path d="M591 149 C670 149 670 27 747 60 S856 274 954 242 S1112 50 1210 82" />
+      <path d="M591 151 C670 151 670 32 747 68 S856 278 954 246 S1112 59 1210 91" />
+      <path d="M591 153 C670 153 670 37 747 76 S856 282 954 250 S1112 68 1210 100" />
+      <path d="M591 155 C670 155 670 42 747 84 S856 286 954 254 S1112 77 1210 109" />
+      <path d="M591 157 C670 157 670 47 747 92 S856 290 954 258 S1112 86 1210 118" />
+      <path d="M591 159 C670 159 670 52 747 100 S856 294 954 262 S1112 95 1210 127" />
+      <path d="M591 161 C670 161 670 57 747 108 S856 298 954 266 S1112 104 1210 136" />
+      <path d="M591 163 C670 163 670 62 747 116 S856 302 954 270 S1112 113 1210 145" />
+      <path d="M591 165 C670 165 670 67 747 124 S856 306 954 274 S1112 122 1210 154" />
+      <path d="M591 167 C670 167 670 72 747 132 S856 310 954 278 S1112 131 1210 163" />
+      <path d="M591 169 C670 169 670 77 747 140 S856 314 954 282 S1112 140 1210 172" />
+      <path d="M591 171 C670 171 670 82 747 148 S856 318 954 286 S1112 149 1210 181" />
+    </g>
+    <text class="display white" x="54" y="99">Hermes</text>
+    <text class="display white" x="54" y="185">Voice Bridge</text>
+    <text class="mist" x="60" y="237" style="font-size:26px">Room console design guide</text>
+    <!-- Airpost Aurora Gold. Group copied verbatim from assets/icons/icon.svg. -->
+    <g transform="translate(836 10) scale(0.5)">
+  <g transform="translate(256 256) scale(1.175) translate(-239 -249)">
+    <g id="wing" fill="#7CBBFA">
+      <path d="M60 92 C113 150 190 151 296 168 C258 172 228 190 207 219 C97 216 27 163 60 92Z" />
+      <path d="M64 181 C97 216 142 230 203 226 Q187 251 184.5 282.5 C92 280 49 234 64 181Z" />
+      <path d="M93 269 C119 286 151 294 184.5 291 Q186 335 217.5 368.5 C131 347 96 310 93 269Z" />
+    </g>
+    <path id="bubble-contour" fill="#D49A18" stroke="#D49A18" stroke-width="14" stroke-linejoin="round" d="M402 356 L423 402 Q424 405 421 404 L370 384 C327 412 265 413 222 365 C181 318 183 253 223 209 C265 161 338 160 385 198 C432 237 438 309 402 356Z" />
+    <path id="speech" fill="#58E9CE" d="M402 356 L423 402 Q424 405 421 404 L370 384 C327 412 265 413 222 365 C181 318 183 253 223 209 C265 161 338 160 385 198 C432 237 438 309 402 356Z" />
+    <g id="microphone" fill="#0A2635">
+      <rect x="279" y="207" width="60" height="100" rx="30" />
+      <path d="M255 277V278 A54 54 0 0 0 363 278V277 M309 333V362 M280 362H338" stroke="#0A2635" fill="none" stroke-width="21" stroke-linecap="round" />
+    </g>
+  </g>
+    </g>
+  </g>
+  <g id="room-examples">
+    <rect y="276" width="1200" height="362" fill="#F3F7FA"/>
+    <text class="h" x="60" y="336">Room status</text>
+    <text class="dim end" x="1140" y="334">One device, two moments during a request</text>
+    <g transform="translate(60 368)">
+      <rect width="528" height="226" rx="16" fill="#FFFFFF" stroke="#C3D3DF" stroke-width="1.5"/>
+      <use href="#speaker" x="28" y="26" color="#102438"/>
+      <text class="room" x="108" y="56">Kitchen</text>
+      <text class="dim" x="108" y="87">Counter speaker</text>
+      <use href="#listen" class="line" stroke="#006D60" transform="translate(355 51) scale(.72)"/>
+      <text class="b teal" x="380" y="59">Listening</text>
+      <path class="rule" d="M28 120H500"/>
+      <g class="line" transform="translate(56 169)" stroke="#486175">
+        <use href="#cloud"/><path d="M-10 8H9M-15 -16L15 15"/>
+      </g>
+      <text class="b" x="108" y="162">Not sending mic audio to cloud</text>
+      <text class="dim" x="108" y="195">Buffering locally while connecting</text>
+    </g>
+    <g transform="translate(612 368)">
+      <rect width="528" height="226" rx="16" fill="#102438"/>
+      <use href="#speaker" x="28" y="26" color="#FFFFFF"/>
+      <text class="room white" x="108" y="56">Kitchen</text>
+      <text class="mist" x="108" y="87">Counter speaker</text>
+      <use href="#listen" class="line" stroke="#58E9CE" transform="translate(355 51) scale(.72)"/>
+      <text class="b mint" x="380" y="59">Listening</text>
+      <path d="M28 120H500" stroke="#486175" stroke-width="1.5"/>
+      <g class="line" transform="translate(56 169)" stroke="#FFCC66">
+        <use href="#cloud"/><path d="M0 16V-3M-6 3L0 -3L6 3"/>
+      </g>
+      <text class="b amber" x="108" y="162">Sending mic audio to cloud</text>
+      <text class="mist" x="108" y="195">Live voice connection</text>
+    </g>
+  </g>
+  <g id="state-key">
+    <text class="h" x="60" y="700">Device states</text>
+    <text class="dim end" x="1140" y="698">If reports are stale, show "Cloud mic status unknown".</text>
+    <g class="line" transform="translate(0 760)">
+      <circle cx="156" r="17" stroke="#486175"/>
+      <path d="M150 0H162" stroke="#486175"/>
+      <use href="#listen" x="378" stroke="#006D60"/>
+      <g transform="translate(600 0)" fill="#006D60">
+        <circle cx="-15" r="4.5"/><circle r="4.5"/><circle cx="15" r="4.5"/>
+      </g>
+      <path transform="translate(822 0)" stroke="#006D60" d="M-19 -6H-11L-1 -15V15L-11 6H-19Z M6 -8Q14 0 6 8 M12 -15Q27 0 12 15"/>
+      <path transform="translate(1044 0)" stroke="#AC3344" d="M-17 -17L17 17 M-20 -8Q-17 -11 -14 -12 M-6 -15Q8 -18 20 -8 M-13 0Q-9 -4 -5 -4 M5 -5Q10 -4 13 0 M-6 8Q0 3 6 8 M0 15V16"/>
+    </g>
+    <g class="center">
+      <text class="b" x="156" y="815">Idle</text>
+      <text class="b" x="378" y="815">Listening</text>
+      <text class="b" x="600" y="815">Thinking</text>
+      <text class="b" x="822" y="815">Speaking</text>
+      <text class="b" x="1044" y="815" style="fill:#AC3344">Offline</text>
+      <text class="small dim" x="156" y="845">Local wake word</text>
+      <text class="small dim" x="378" y="845">Hearing a request</text>
+      <text class="small dim" x="600" y="845">Hermes is working</text>
+      <text class="small dim" x="822" y="845">Playing a reply</text>
+      <text class="small dim" x="1044" y="845">Device unreachable</text>
+    </g>
+    <path class="rule" d="M60 886H1140"/>
+  </g>
+  <g id="palette">
+    <text class="h" x="60" y="946">Interface colors</text>
+    <text class="dim end" x="1140" y="944">Pair each text color with the surface in its row.</text>
+    <text class="b" x="60" y="1045">Light</text>
+    <text class="b" x="60" y="1111">Dark</text>
+    <g class="center" transform="translate(168 0)">
+      <text class="small b" x="66" y="992">Surface</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#FFFFFF" stroke="#C3D3DF"/>
+      <text class="mono" x="66" y="1044">#FFFFFF</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#102438"/>
+      <text class="mono white" x="66" y="1110">#102438</text>
+    </g>
+    <g class="center" transform="translate(308 0)">
+      <text class="small b" x="66" y="992">Text</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#102438"/>
+      <text class="mono white" x="66" y="1044">#102438</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#FFFFFF" stroke="#C3D3DF"/>
+      <text class="mono" x="66" y="1110">#FFFFFF</text>
+    </g>
+    <g class="center" transform="translate(448 0)">
+      <text class="small b" x="66" y="992">Detail</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#486175"/>
+      <text class="mono white" x="66" y="1044">#486175</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#B8CDDF"/>
+      <text class="mono" x="66" y="1110">#B8CDDF</text>
+    </g>
+    <g class="center" transform="translate(588 0)">
+      <text class="small b" x="66" y="992">Action</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#145EA8"/>
+      <text class="mono white" x="66" y="1044">#145EA8</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#7CBBFA"/>
+      <text class="mono" x="66" y="1110">#7CBBFA</text>
+    </g>
+    <g class="center" transform="translate(728 0)">
+      <text class="small b" x="66" y="992">Voice</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#006D60"/>
+      <text class="mono white" x="66" y="1044">#006D60</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#58E9CE"/>
+      <text class="mono" x="66" y="1110">#58E9CE</text>
+    </g>
+    <g class="center" transform="translate(868 0)">
+      <text class="small b" x="66" y="992">Sending</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#844D00"/>
+      <text class="mono white" x="66" y="1044">#844D00</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#FFCC66"/>
+      <text class="mono" x="66" y="1110">#FFCC66</text>
+    </g>
+    <g class="center" transform="translate(1008 0)">
+      <text class="small b" x="66" y="992">Fault</text>
+      <rect y="1010" width="132" height="54" rx="6" fill="#AC3344"/>
+      <text class="mono white" x="66" y="1044">#AC3344</text>
+      <rect y="1076" width="132" height="54" rx="6" fill="#FFA7AC"/>
+      <text class="mono" x="66" y="1110">#FFA7AC</text>
+    </g>
+    <text class="b" x="60" y="1191">Airpost Aurora Gold</text>
+    <g transform="translate(348 1157)">
+      <rect width="48" height="48" rx="8" fill="#7CBBFA"/>
+      <text class="small b" x="62" y="18">Wing</text>
+      <text class="mono dim" x="62" y="44">#7CBBFA</text>
+    </g>
+    <g transform="translate(551 1157)">
+      <rect width="48" height="48" rx="8" fill="#58E9CE"/>
+      <text class="small b" x="62" y="18">Bubble</text>
+      <text class="mono dim" x="62" y="44">#58E9CE</text>
+    </g>
+    <g transform="translate(754 1157)">
+      <rect width="48" height="48" rx="8" fill="#D49A18"/>
+      <text class="small b" x="62" y="18">Edge</text>
+      <text class="mono dim" x="62" y="44">#D49A18</text>
+    </g>
+    <g transform="translate(957 1157)">
+      <rect width="48" height="48" rx="8" fill="#0A2635"/>
+      <text class="small b" x="62" y="18">Mic</text>
+      <text class="mono dim" x="62" y="44">#0A2635</text>
+    </g>
+    <path class="rule" d="M60 1244H1140"/>
+  </g>
+  <g id="typography">
+    <text class="h" x="60" y="1306">Type scale</text>
+    <text class="small dim" x="60" y="1343">System sans for labels, mono for measurements</text>
+    <text class="room" x="60" y="1407">Kitchen</text>
+    <text class="mono dim end" x="556" y="1404">32/40  Bold</text>
+    <text class="b" x="60" y="1452">Counter speaker</text>
+    <text class="mono dim end" x="556" y="1452">22/28  Bold</text>
+    <text x="60" y="1497" style="font-size:16px">Waiting for the wake word</text>
+    <text class="mono dim end" x="556" y="1497">16/24  Regular</text>
+    <text class="mono" x="60" y="1542" style="font-size:16px">15 s</text>
+    <text class="mono dim end" x="556" y="1542">16/24  Mono</text>
+  </g>
+  <path class="rule" d="M600 1280V1552"/>
+  <g id="spacing-and-focus">
+    <text class="h" x="644" y="1306">Spacing and focus</text>
+    <text class="small dim" x="644" y="1343">4 px base unit. Stack rows on narrow screens.</text>
+    <g fill="#145EA8">
+      <rect x="644" y="1378" width="4" height="24"/>
+      <rect x="725" y="1378" width="8" height="24"/>
+      <rect x="806" y="1378" width="12" height="24"/>
+      <rect x="887" y="1378" width="16" height="24"/>
+      <rect x="968" y="1378" width="24" height="24"/>
+      <rect x="1064" y="1378" width="32" height="24"/>
+    </g>
+    <text class="mono" x="658" y="1397">4</text>
+    <text class="mono" x="743" y="1397">8</text>
+    <text class="mono" x="828" y="1397">12</text>
+    <text class="mono" x="913" y="1397">16</text>
+    <text class="mono" x="1002" y="1397">24</text>
+    <text class="mono" x="1106" y="1397">32</text>
+    <g transform="translate(649 1458)">
+      <rect x="-4" y="-4" width="188" height="60" rx="12" fill="none" stroke="#145EA8" stroke-width="2"/>
+      <rect width="180" height="52" rx="8" fill="#145EA8"/>
+      <text class="white small b center" x="90" y="33">View device</text>
+    </g>
+    <text class="small b" x="870" y="1477">Keyboard focus</text>
+    <text class="small dim" x="870" y="1508">2 px ring, 3 px gap</text>
+    <text class="small dim" x="644" y="1546">Keep touch targets at least 44 × 44 px.</text>
+  </g>
+</svg>

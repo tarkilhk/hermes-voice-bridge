@@ -12,6 +12,10 @@ First, speak a request, hear the reply and interrupt it. Verify that Hermes hand
 
 Record which checks ran end to end and which used simulations. A simulated provider cannot establish subscription compatibility. Physical wake-word detection and room acoustics need separate device tests.
 
+## Future milestone: local admin UI
+
+Start with file-based configuration. The temporary browser client simulates room hardware, so the first milestone needs no admin panel. When we integrate physical speakers, add a protected [local admin UI](admin-ui.md) for room assignments, live device status and connectivity diagnostics.
+
 ## Hermes compatibility
 
 The bridge must work with an unmodified Hermes installation and without Hermes Desktop running. Keep bridge code in this repository and reuse Hermes's authentication and delegation mechanisms. If an interface is missing, document the exact gap and assess a plugin or an upstream change before making either a dependency.
