@@ -460,6 +460,13 @@ class UtteranceAccumulator:
             result = transcript_block
         return result[:budget]
 
+    def clear_pending_fragments(self) -> None:
+        """Clear buffered pre-boundary user fragments while preserving ``active_delegation_id``."""
+        self._pending_user_fragments.clear()
+        self._pending_delegation = None
+        self._aside_deadline = None
+        self._current_user_utterance_id = self._allocate_utterance_id("user")
+
     def reset_pending(self) -> None:
         """Clear pending/held delegation and aside state while keeping bounded history."""
         self._pending_user_fragments.clear()

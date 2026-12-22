@@ -638,6 +638,9 @@ class _CallControlAdapter:
     async def switch_hermes_session(self, handle: RoomSessionHandle) -> None:
         await self._coordinator._switch_hermes_session(self._call, handle)
 
+    def clear_pending_utterances(self) -> None:
+        self._call.accumulator.clear_pending_fragments()
+
 
 class VoiceCoordinator:
     """Orchestrates a room's Live voice connection, pre-connect buffer, delegation & barge-in."""
@@ -901,7 +904,7 @@ class VoiceCoordinator:
         self._sink_to_device_id[id(sink)] = effective_device_id
         current_state: RoomCallState = (
             self._active_call.state
-            if self._active_call is not None and self._active_call.room_id == room_id
+            if self._active_call is not None and self._active_call.sink is sink
             else "idle"
         )
         record = await self._device_registry.register_connection(
@@ -1025,8 +1028,18 @@ class VoiceCoordinator:
         display_name: str | None = None,
     ) -> tuple[Any, bool]:
         """Pair a discovered speaker and optionally bind it to ``room_id``."""
+        existing = self._device_registry.get_device(device_id)
+        if existing is None:
+            raise KeyError(f"Unknown device: {device_id}")
+
+        cleaned_room = room_id.strip() if isinstance(room_id, str) and room_id.strip() else None
+        if existing.paired and cleaned_room is not None and existing.room_id != cleaned_room:
+            if display_name and display_name.strip():
+                existing.display_name = display_name.strip()
+            return await self.reassign_device_room(device_id, cleaned_room)
+
         record, delivered = await self._device_registry.pair_device(
-            device_id, room_id=room_id, display_name=display_name
+            device_id, room_id=cleaned_room, display_name=display_name
         )
         if record.connected and record.sink is not None and record.room_id:
             async with self._wake_lock:
@@ -1097,13 +1110,19 @@ class VoiceCoordinator:
         calling ``session.interrupt`` on any in-flight Hermes turn in that room.
         """
         async with self._wake_lock:
-            room_entry = self._rooms.get(room_id)
             if sink is not None:
+                registered_dev_id = self._sink_to_device_id.get(id(sink))
+                if registered_dev_id:
+                    rec = self._device_registry.get_device(registered_dev_id)
+                    if rec is not None and rec.room_id:
+                        room_id = rec.room_id
                 effective_sink = sink
-                attached_device_id = self._sink_to_device_id.get(id(sink)) or device_id
+                attached_device_id = registered_dev_id or device_id
+                room_entry = self._rooms.get(room_id)
                 if room_entry is None:
                     self._rooms[room_id] = (sink, attached_device_id)
             else:
+                room_entry = self._rooms.get(room_id)
                 if room_entry is None:
                     raise VoiceConnectionError(f"Room {room_id!r} is not attached")
                 effective_sink, attached_device_id = room_entry
@@ -1457,17 +1476,25 @@ class VoiceCoordinator:
 
         if isinstance(event, WireErrorEvent):
             code = _classify_alert(VoiceConnectionError(f"{event.code or ''}: {event.message}"))
-            safe_msg = sanitize_sensitive_text(
-                event.message or "", self._config.hermes_session_token
-            )
             await self._send_json(
                 call.sink,
                 {
                     "type": "alert",
                     "code": code,
-                    "message": safe_msg or _safe_alert_message(code),
+                    "message": _safe_alert_message(code),
                 },
             )
+            err_code_lower = (event.code or "").lower()
+            is_terminal = code in ("quota_exceeded", "subscription_unavailable") or err_code_lower in (
+                "quota_exceeded",
+                "rate_limit_exceeded",
+                "insufficient_quota",
+                "unauthorized",
+                "forbidden",
+                "protocol_violation",
+            )
+            if is_terminal:
+                await self._teardown_call(call, reason=code)
             return
 
         if isinstance(event, SessionClosedEvent):
@@ -1584,6 +1611,9 @@ class VoiceCoordinator:
         )
         call.speech_generation += 1
         call.assistant_streaming_started = False
+        if call.voice_conn is not None:
+            call.voice_conn.clear_output_audio()
+        await self._send_json(call.sink, {"type": "playback_flush"})
 
         # Stop listening to the previous thread's stream WITHOUT calling session.interrupt so
         # any in-flight Hermes work in the displaced thread completes safely in its own thread.
@@ -1890,8 +1920,19 @@ class VoiceCoordinator:
 
                     if ev.method == "session.info":
                         info_gen = ev.params.get("execution_generation")
-                        if isinstance(info_gen, int):
+                        if isinstance(info_gen, int) and (
+                            call.active_execution_generation is None
+                            or info_gen >= call.active_execution_generation
+                        ):
                             call.active_execution_generation = info_gen
+
+                    ev_exec_gen = ev.params.get("execution_generation")
+                    if (
+                        isinstance(ev_exec_gen, int)
+                        and call.active_execution_generation is not None
+                        and ev_exec_gen != call.active_execution_generation
+                    ):
+                        continue
 
                     await self._policy.on_hermes_event(ctrl, ev)
 
@@ -2186,24 +2227,33 @@ class VoiceCoordinator:
                 logger.exception("Error in room_provider.on_live_connection_ended")
 
         call.state = "idle"
-        if call.device_id:
-            self._device_registry.mark_cloud_audio_stopped(call.device_id)
-            rec = self._device_registry.get_device(call.device_id)
-            if rec is not None and rec.connected:
-                await self._device_registry.update_device_state(
-                    call.device_id,
-                    "idle",
-                    capture_mode="idle",
-                    bridge_sending_to_cloud=False,
-                )
-        await self._send_json(call.sink, {"type": "session_ended", "reason": reason})
-        await self._send_json(
-            call.sink,
-            {
-                "type": "state",
-                "state": "idle",
-                "room_id": call.room_id,
-                "active_room_id": self.active_room_id,
-            },
+        is_superseded = (
+            self._active_call is not None
+            and self._active_call is not call
+            and (
+                self._active_call.sink is call.sink
+                or (call.device_id is not None and self._active_call.device_id == call.device_id)
+            )
         )
+        if not is_superseded:
+            if call.device_id:
+                self._device_registry.mark_cloud_audio_stopped(call.device_id)
+                rec = self._device_registry.get_device(call.device_id)
+                if rec is not None and rec.connected:
+                    await self._device_registry.update_device_state(
+                        call.device_id,
+                        "idle",
+                        capture_mode="idle",
+                        bridge_sending_to_cloud=False,
+                    )
+            await self._send_json(call.sink, {"type": "session_ended", "reason": reason})
+            await self._send_json(
+                call.sink,
+                {
+                    "type": "state",
+                    "state": "idle",
+                    "room_id": call.room_id,
+                    "active_room_id": self.active_room_id,
+                },
+            )
         await self._broadcast_room_status()

@@ -230,6 +230,7 @@ class GptLiveConnection(LiveVoiceConnection):
         self._inbound_audio_tasks = inbound_audio_tasks
         self._on_local_close = on_local_close
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
 
     @property
     def session_id(self) -> str:
@@ -312,34 +313,43 @@ class GptLiveConnection(LiveVoiceConnection):
         return await asyncio.wait_for(self._output_audio_queue.get(), timeout=timeout_s)
 
     async def close(self) -> None:
-        """Gracefully send ``session.close``, close WebRTC, and discard all audio buffers."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._on_local_close is not None:
-            self._on_local_close()
+        """Gracefully send ``session.close``, close WebRTC, and discard all audio buffers.
 
-        # Best-effort graceful frameless_bidi close before shutting down transport.
-        if self._channel.readyState == "open":
-            try:
-                self._channel.send(serialize_wire_event(encode_session_close()))
-                # Yield briefly so SCTP flushes the close message before teardown.
-                await asyncio.sleep(0.05)
-            except Exception:
-                pass
+        Cancellation-safe: shares one cleanup task so WebRTC tracks and peer connection
+        are always disposed even if a caller cancels during the graceful flush delay.
+        """
+        if self._close_task is None:
+            self._closed = True
+            if self._on_local_close is not None:
+                self._on_local_close()
+            self._close_task = asyncio.create_task(
+                self._close_impl(), name=f"gpt-live-close-{self._session_id}"
+            )
+        await asyncio.shield(self._close_task)
 
-        self._outbound_track.stop()
-        _drain_queue(self._output_audio_queue)
+    async def _close_impl(self) -> None:
+        try:
+            # Best-effort graceful frameless_bidi close before shutting down transport.
+            if self._channel.readyState == "open":
+                try:
+                    self._channel.send(serialize_wire_event(encode_session_close()))
+                    # Yield briefly so SCTP flushes the close message before teardown.
+                    await asyncio.sleep(0.05)
+                except Exception:
+                    pass
+        finally:
+            self._outbound_track.stop()
+            _drain_queue(self._output_audio_queue)
 
-        tasks = list(self._inbound_audio_tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._inbound_audio_tasks.clear()
+            tasks = list(self._inbound_audio_tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._inbound_audio_tasks.clear()
 
-        await self._pc.close()
-        _drain_queue(self._output_audio_queue)
+            await self._pc.close()
+            _drain_queue(self._output_audio_queue)
 
 
 class GptLiveEngine(VoiceEngine):
@@ -482,6 +492,11 @@ class GptLiveEngine(VoiceEngine):
             if resp.has_auth_fallback:
                 raise SubscriptionAuthError(
                     f"Refusing voice-live session with auth_fallback={resp.auth_fallback!r}"
+                )
+            if resp.engine is not None and resp.engine != self.name:
+                raise SubscriptionAuthError(
+                    f"Refusing voice-live session with unexpected engine {resp.engine!r}; "
+                    f"expected {self.name!r}"
                 )
             if resp.protocol != REQUIRED_WIRE_PROTOCOL:
                 raise ProtocolViolationError(

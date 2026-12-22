@@ -21,7 +21,10 @@ HermesProbe = Callable[[], Awaitable[bool]]
 
 _GENERIC_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
 _GENERIC_SECRET_PARAM_RE = re.compile(
-    r"(?i)\b(token|secret|api[_-]?key|authorization)\s*=\s*[^\s&;,\"']+"
+    r"(?i)\b(token|secret|api[_-]?key|password|authorization)\s*=\s*[^\s&;,\"']+"
+)
+_GENERIC_JSON_SECRET_RE = re.compile(
+    r'(?i)("(?:api[_-]?key|token|secret|password|authorization|access[_-]?token|refresh[_-]?token)"\s*:\s*")([^"]+)(")'
 )
 
 
@@ -53,6 +56,7 @@ class AdminDiagnosticsService:
         cleaned = sanitize_sensitive_text(cleaned, self._config.admin_token)
         cleaned = _GENERIC_BEARER_RE.sub("Bearer [REDACTED]", cleaned)
         cleaned = _GENERIC_SECRET_PARAM_RE.sub(r"\1=[REDACTED]", cleaned)
+        cleaned = _GENERIC_JSON_SECRET_RE.sub(r"\1[REDACTED]\3", cleaned)
         # Strip any newline stack fragments; keep single concise operator-facing sentence.
         single_line = " ".join(cleaned.splitlines()).strip()
         if len(single_line) > 240:

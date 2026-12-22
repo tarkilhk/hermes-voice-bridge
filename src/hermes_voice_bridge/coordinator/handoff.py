@@ -161,11 +161,14 @@ async def classify_room_routing_intent(
         raw_source = _clean_optional_str(parsed.get("source_room"))
         if raw_source is None:
             return HandoffDecision(action="none")
-        # Normalize against known unexpired other active rooms (case-insensitive).
-        lookup = {room.lower(): room for room in active_others}
-        matched_room = lookup.get(raw_source.lower())
-        if matched_room is None:
-            return HandoffDecision(action="none")
+        # Normalize against known unexpired other active rooms; refuse ambiguous case collisions.
+        if raw_source in active_others:
+            matched_room = raw_source
+        else:
+            matches = [room for room in active_others if room.lower() == raw_source.lower()]
+            if len(matches) != 1:
+                return HandoffDecision(action="none")
+            matched_room = matches[0]
         return HandoffDecision(
             action="handoff",
             source_room=matched_room,

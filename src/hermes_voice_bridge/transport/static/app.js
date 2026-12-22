@@ -43,6 +43,8 @@
 
   // Web Audio capture & playback state (ephemeral in-memory only).
   let audioCtx = null;
+  let outputGainNode = null;
+  let outputVolume = 0.7;
   let workletLoaded = false;
   let micStream = null;
   let micSourceNode = null;
@@ -83,11 +85,34 @@
     if (!audioCtx) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
+      outputGainNode = audioCtx.createGain();
+      outputGainNode.gain.value = outputVolume;
+      outputGainNode.connect(audioCtx.destination);
     }
     if (audioCtx.state === "suspended") {
       audioCtx.resume();
     }
     return audioCtx;
+  }
+
+  function playAdminChime() {
+    try {
+      const ctx = ensureAudioContext();
+      const osc = ctx.createOscillator();
+      const env = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+      osc.frequency.setValueAtTime(880.0, ctx.currentTime + 0.12);
+      env.gain.setValueAtTime(0.001, ctx.currentTime);
+      env.gain.exponentialRampToValueAtTime(0.25, ctx.currentTime + 0.02);
+      env.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+      osc.connect(env);
+      env.connect(outputGainNode || ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.36);
+    } catch (_err) {
+      // AudioContext may require a prior user gesture.
+    }
   }
 
   function showSwitchNotice(fromRoom, toRoom) {
@@ -327,7 +352,7 @@
 
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(ctx.destination);
+    source.connect(outputGainNode || ctx.destination);
 
     const now = ctx.currentTime;
     const startAt = Math.max(now + 0.01, nextPlayTime);
@@ -607,6 +632,32 @@
             );
           }
           renderAllUI();
+          break;
+        }
+        case "admin_command": {
+          const cmd = frame.command || "";
+          if (cmd === "set_volume" && typeof frame.volume === "number") {
+            outputVolume = Math.max(0, Math.min(1, frame.volume / 100));
+            if (outputGainNode) {
+              outputGainNode.gain.value = outputVolume;
+            }
+            appendTranscript("system", `Admin set speaker volume to ${frame.volume}%.`, targetRoom);
+          } else if (cmd === "play_test_audio") {
+            playAdminChime();
+            appendTranscript("system", "Admin triggered test audio chime.", targetRoom);
+          } else if (cmd === "set_wake_sensitivity" && typeof frame.wake_sensitivity === "number") {
+            appendTranscript(
+              "system",
+              `Admin updated wake-word sensitivity to ${frame.wake_sensitivity.toFixed(2)}.`,
+              targetRoom,
+            );
+          } else if (cmd === "assign_room" && frame.room_id) {
+            appendTranscript(
+              "system",
+              `Admin assigned this speaker to room "${frame.room_id}".`,
+              targetRoom,
+            );
+          }
           break;
         }
         default:

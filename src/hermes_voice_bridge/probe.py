@@ -15,6 +15,8 @@ import time
 from dataclasses import replace
 from typing import Any
 
+import numpy as np
+
 from hermes_voice_bridge.config import BridgeConfig
 from hermes_voice_bridge.errors import BridgeError, HermesRpcError, sanitize_sensitive_text
 from hermes_voice_bridge.hermes.client import HermesClient
@@ -193,11 +195,18 @@ async def run_probe(
                 while audio_frames < 3:
                     remaining = output_deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError("Timed out waiting for output PCM16 audio frames")
+                        raise TimeoutError("Timed out waiting for non-silent output PCM16 audio frames")
                     pcm = await voice_conn.next_output_audio(timeout_s=remaining)
-                    if pcm:
-                        audio_frames += 1
-                        audio_bytes += len(pcm)
+                    if not pcm:
+                        continue
+                    usable = len(pcm) - (len(pcm) % 2)
+                    if usable <= 0:
+                        continue
+                    peak = int(np.max(np.abs(np.frombuffer(pcm[:usable], dtype="<i2"))))
+                    if peak <= 32:
+                        continue
+                    audio_frames += 1
+                    audio_bytes += len(pcm)
 
             await asyncio.gather(_collect_output_transcript(), _collect_output_audio())
             report["output_transcript"] = " ".join(output_fragments)

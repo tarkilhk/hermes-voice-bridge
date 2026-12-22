@@ -92,6 +92,7 @@ class _PendingServerRequest:
     questions: tuple[dict[str, Any], ...]
     structured_questions: bool
     execution_generation: int | None = None
+    min_speech_seq: int = 0
     spoken_once: bool = False
 
 
@@ -121,6 +122,40 @@ def _extract_oneshot_text(result: Mapping[str, Any]) -> str | None:
         if isinstance(val, str) and val.strip():
             return val.strip()
     return None
+
+
+def _strict_json_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _parse_strict_json_object(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Strictly parse a single JSON object with no duplicate keys or surrounding prose.
+
+    Used for safety-critical Approval decisions so contradictory prose containing an
+    affirmative JSON example or duplicate ``decision`` keys is always rejected.
+    """
+    if any(k in result for k in ("decision", "choice")):
+        return dict(result)
+
+    raw_text = _extract_oneshot_text(result)
+    if not raw_text:
+        return None
+
+    candidate = raw_text.strip()
+    fence_match = _JSON_FENCE_RE.fullmatch(candidate)
+    if fence_match:
+        candidate = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(candidate, object_pairs_hook=_strict_json_pairs_hook)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _parse_json_object(result: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -549,6 +584,9 @@ class VoiceResiliencePolicy:
         self._clear_idle_utterance(state)
 
         if state.pending_request is not None:
+            # Reject speech buffered BEFORE the pending Approval/Clarify request arrived.
+            if state.user_speech_seq <= state.pending_request.min_speech_seq:
+                return True
             self._cancel_silence_timer(state)
             await self._handle_pending_request_reply(ctrl, state, text)
             return True
@@ -620,11 +658,14 @@ class VoiceResiliencePolicy:
             request.params, ("prompt_id", "request_id", "id")
         )
         if not request_id:
-            logger.warning("Ignoring Hermes %s request without request_id: %r", request.method, request)
+            logger.warning("Ignoring Hermes %s request without request_id", request.method)
             return
 
         raw_exec_gen = request.params.get("execution_generation")
         exec_gen = raw_exec_gen if isinstance(raw_exec_gen, int) else None
+        active_exec_gen = ctrl.execution_generation
+        if exec_gen is not None and active_exec_gen is not None and exec_gen != active_exec_gen:
+            return
 
         if request_id in state.seen_request_ids:
             return
@@ -632,6 +673,12 @@ class VoiceResiliencePolicy:
 
         self._cancel_silence_timer(state)
         self._cancel_farewell_pending(state)
+        # Establish a clean reply boundary: discard any buffered speech captured before this request.
+        self._clear_idle_utterance(state)
+        clear_pending_fn = getattr(ctrl, "clear_pending_utterances", None)
+        if callable(clear_pending_fn):
+            clear_pending_fn()
+        boundary_speech_seq = state.user_speech_seq
 
         if request.method == "approval":
             prompt_text = _extract_str(
@@ -649,6 +696,7 @@ class VoiceResiliencePolicy:
                 questions=(),
                 structured_questions=False,
                 execution_generation=exec_gen,
+                min_speech_seq=boundary_speech_seq,
             )
             spoken = _format_approval_prompt(pending)
         else:
@@ -664,6 +712,7 @@ class VoiceResiliencePolicy:
                 questions=questions,
                 structured_questions=structured,
                 execution_generation=exec_gen,
+                min_speech_seq=boundary_speech_seq,
             )
             spoken = _format_clarify_prompt(pending)
 
@@ -899,11 +948,15 @@ class VoiceResiliencePolicy:
         pending: _PendingServerRequest,
         user_text: str,
     ) -> None:
+        cleaned_reply = user_text.strip()
+        if not cleaned_reply or not any(ch.isalnum() for ch in cleaned_reply):
+            return
+
         offered = list(pending.choices)
         prompt = (
             f"Approval request: {pending.prompt_text or json.dumps(pending.params, ensure_ascii=False)}\n"
             f"Offered choices: {json.dumps(offered, ensure_ascii=False)}\n"
-            f"User spoken reply: {user_text!r}\n"
+            f"User spoken reply: {cleaned_reply!r}\n"
             "Return JSON {\"decision\": \"<choice or 'ambiguous'>\"}."
         )
 
@@ -914,7 +967,7 @@ class VoiceResiliencePolicy:
                 system=_APPROVAL_SYSTEM_PROMPT,
                 response_format={"type": "json_object"},
             )
-            parsed = _parse_json_object(result)
+            parsed = _parse_strict_json_object(result)
         except (HermesRpcError, Exception) as exc:
             logger.warning("Approval llm.oneshot interpretation failed: %s", exc)
             parsed = None
@@ -928,10 +981,13 @@ class VoiceResiliencePolicy:
 
         raw_decision = None
         if parsed is not None:
-            for key in ("decision", "choice"):
-                if isinstance(parsed.get(key), str):
-                    raw_decision = parsed[key].strip().lower()
-                    break
+            decision_values = [
+                parsed[key].strip().lower()
+                for key in ("decision", "choice")
+                if isinstance(parsed.get(key), str) and parsed[key].strip()
+            ]
+            if len(set(decision_values)) == 1:
+                raw_decision = decision_values[0]
 
         normalized_choices = {c.lower(): c for c in pending.choices}
         deny_choices = _DENY_APPROVAL_CHOICES & set(normalized_choices.keys())
@@ -981,9 +1037,12 @@ class VoiceResiliencePolicy:
         pending: _PendingServerRequest,
         user_text: str,
     ) -> None:
+        cleaned_reply = user_text.strip()
+        if not cleaned_reply or not any(ch.isalnum() for ch in cleaned_reply):
+            return
         prompt = (
             f"Clarify questions: {json.dumps(list(pending.questions), ensure_ascii=False)}\n"
-            f"User spoken reply: {user_text!r}\n"
+            f"User spoken reply: {cleaned_reply!r}\n"
             "Return JSON {\"resolved\": true|false, \"answers\": {\"<question_id>\": \"<answer>\"}}."
         )
 

@@ -215,21 +215,24 @@ class HermesClient:
                 f"Failed to connect to Hermes WebSocket: {safe_detail}"
             ) from None
 
-        self._reader_task = asyncio.create_task(self._reader_loop(), name="hermes-ws-reader")
+        ws = self._ws
+        self._reader_task = asyncio.create_task(self._reader_loop(ws), name="hermes-ws-reader")
         try:
-            await asyncio.wait_for(self._ready_event.wait(), timeout=self._connect_timeout_s)
-        except TimeoutError as exc:
-            await self._close_ws()
-            raise HermesRpcError("Timed out waiting for Hermes gateway.ready") from exc
+            try:
+                await asyncio.wait_for(self._ready_event.wait(), timeout=self._connect_timeout_s)
+            except TimeoutError as exc:
+                raise HermesRpcError("Timed out waiting for Hermes gateway.ready") from exc
 
-        if self._ws_closed_error is not None:
-            err = self._ws_closed_error
-            await self._close_ws()
-            safe_err = sanitize_sensitive_text(str(err), self._config.hermes_session_token)
-            raise HermesRpcError(f"Hermes WebSocket closed before ready: {safe_err}") from None
+            if self._ws_closed_error is not None:
+                err = self._ws_closed_error
+                safe_err = sanitize_sensitive_text(str(err), self._config.hermes_session_token)
+                raise HermesRpcError(f"Hermes WebSocket closed before ready: {safe_err}") from None
 
-        await self.request("client.capabilities", {"server_requests": True})
-        return self._ready_payload or {}
+            await self.request("client.capabilities", {"server_requests": True})
+            return self._ready_payload or {}
+        except BaseException:
+            await self._close_ws()
+            raise
 
     async def close(self) -> None:
         """Close the WebSocket and HTTP client session cleanly."""
@@ -545,8 +548,8 @@ class HermesClient:
             if queue in self._server_request_queues:
                 self._server_request_queues.remove(queue)
 
-    async def _reader_loop(self) -> None:
-        ws = self._ws
+    async def _reader_loop(self, ws: aiohttp.ClientWebSocketResponse | None = None) -> None:
+        ws = ws or self._ws
         if ws is None:
             return
         try:
@@ -556,13 +559,17 @@ class HermesClient:
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
                     break
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    self._ws_closed_error = ws.exception() or HermesRpcError("WebSocket error")
+                    if self._ws is ws:
+                        self._ws_closed_error = ws.exception() or HermesRpcError("WebSocket error")
                     break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._ws_closed_error = exc
+            if self._ws is ws:
+                self._ws_closed_error = exc
         finally:
+            if self._ws is not ws:
+                return
             if not self._ready_event.is_set():
                 if self._ws_closed_error is None:
                     self._ws_closed_error = HermesRpcError("WebSocket closed before gateway.ready")
