@@ -24,6 +24,7 @@ from hermes_voice_bridge.errors import (
     ProtocolViolationError,
     SubscriptionAuthError,
     VoiceConnectionError,
+    sanitize_sensitive_text,
 )
 from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.hermes.models import HermesEvent, HermesServerRequest
@@ -330,6 +331,9 @@ class CoordinatorControl(Protocol):
     """Safe facade exposed to ResiliencePolicy / Ticket 3 & 5 collaborators."""
 
     @property
+    def call_id(self) -> int: ...
+
+    @property
     def room_id(self) -> str: ...
 
     @property
@@ -340,6 +344,9 @@ class CoordinatorControl(Protocol):
 
     @property
     def active_delegation_id(self) -> str | None: ...
+
+    @property
+    def has_pending_delegation(self) -> bool: ...
 
     @property
     def execution_generation(self) -> int | None: ...
@@ -496,6 +503,15 @@ def _classify_alert(exc: BaseException) -> AlertCode:
     return "voice_error"
 
 
+def _safe_alert_message(code: AlertCode) -> str:
+    """Return a safe user-facing alert message without exposing internal URLs or tokens."""
+    if code == "subscription_unavailable":
+        return "ChatGPT subscription voice service is unavailable or unauthorized."
+    if code == "quota_exceeded":
+        return "ChatGPT subscription voice quota or rate limit was exceeded. Please try again later."
+    return "The voice connection encountered an error. Please try waking again."
+
+
 @dataclass
 class _ActiveCall:
     room_id: str
@@ -550,6 +566,10 @@ class _CallControlAdapter:
     @property
     def active_delegation_id(self) -> str | None:
         return self._call.active_delegation_id
+
+    @property
+    def has_pending_delegation(self) -> bool:
+        return self._call.accumulator.has_pending_delegation
 
     @property
     def execution_generation(self) -> int | None:
@@ -843,13 +863,14 @@ class VoiceCoordinator:
 
     async def detach_room(self, room_id: str, sink: RoomTransportSink | None = None) -> None:
         """Detach a room client transport sink and close its live voice connection if active."""
-        existing = self._rooms.get(room_id)
-        if existing is not None and (sink is None or existing[0] is sink):
-            del self._rooms[room_id]
+        async with self._wake_lock:
+            existing = self._rooms.get(room_id)
+            if existing is not None and (sink is None or existing[0] is sink):
+                del self._rooms[room_id]
 
-        if self._active_call is not None and self._active_call.room_id == room_id:
-            if sink is None or self._active_call.sink is sink:
-                await self._teardown_call(self._active_call, reason="client_disconnected")
+            if self._active_call is not None and self._active_call.room_id == room_id:
+                if sink is None or self._active_call.sink is sink:
+                    await self._teardown_call(self._active_call, reason="client_disconnected")
         await self._broadcast_room_status()
 
     async def wake(self, room_id: str, *, device_id: str | None = None) -> None:
@@ -950,15 +971,17 @@ class VoiceCoordinator:
 
     async def hangup(self, room_id: str, *, reason: str = "client_hangup") -> None:
         """Close the active Live voice connection for ``room_id`` without cancelling Hermes work."""
-        call = self._active_call
-        if call is None or call.room_id != room_id:
-            return
-        await self._teardown_call(call, reason=reason)
+        async with self._wake_lock:
+            call = self._active_call
+            if call is None or call.room_id != room_id:
+                return
+            await self._teardown_call(call, reason=reason)
 
     async def close(self) -> None:
         """Close any active Live voice connection and clean up hooks."""
-        if self._active_call is not None:
-            await self._teardown_call(self._active_call, reason="bridge_shutdown")
+        async with self._wake_lock:
+            if self._active_call is not None:
+                await self._teardown_call(self._active_call, reason="bridge_shutdown")
         for unsub in self._unsub_server_requests:
             unsub()
         self._unsub_server_requests.clear()
@@ -1021,7 +1044,10 @@ class VoiceCoordinator:
                 await voice_conn.close()
             raise
         except Exception as exc:
-            logger.warning("Failed to open live voice connection for room %s: %s", call.room_id, exc)
+            safe_exc = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            logger.warning(
+                "Failed to open live voice connection for room %s: %s", call.room_id, safe_exc
+            )
             call.pre_connect_buffer.clear()
             if voice_conn is not None:
                 await voice_conn.close()
@@ -1029,7 +1055,7 @@ class VoiceCoordinator:
             if not call.closed:
                 await self._send_json(
                     call.sink,
-                    {"type": "alert", "code": code, "message": str(exc)},
+                    {"type": "alert", "code": code, "message": _safe_alert_message(code)},
                 )
                 await self._teardown_call(call, reason=code)
 
@@ -1078,10 +1104,12 @@ class VoiceCoordinator:
             return
         except Exception as exc:
             if not call.closed:
-                logger.warning("Voice event loop error for room %s: %s", call.room_id, exc)
+                safe_exc = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+                logger.warning("Voice event loop error for room %s: %s", call.room_id, safe_exc)
+                code = _classify_alert(exc)
                 await self._send_json(
                     call.sink,
-                    {"type": "alert", "code": _classify_alert(exc), "message": str(exc)},
+                    {"type": "alert", "code": code, "message": _safe_alert_message(code)},
                 )
                 await self._teardown_call(call, reason="voice_error")
 
@@ -1120,9 +1148,16 @@ class VoiceCoordinator:
 
         if isinstance(event, WireErrorEvent):
             code = _classify_alert(VoiceConnectionError(f"{event.code or ''}: {event.message}"))
+            safe_msg = sanitize_sensitive_text(
+                event.message or "", self._config.hermes_session_token
+            )
             await self._send_json(
                 call.sink,
-                {"type": "alert", "code": code, "message": event.message},
+                {
+                    "type": "alert",
+                    "code": code,
+                    "message": safe_msg or _safe_alert_message(code),
+                },
             )
             return
 
@@ -1331,7 +1366,7 @@ class VoiceCoordinator:
                     call,
                     f"There isn't an active conversation in {decision.source_room} to continue right now.",
                     channel="speakable",
-                    delegation_id=None,
+                    delegation_id=settled.delegation_id,
                 )
                 await self._broadcast_room_status()
                 return True
@@ -1361,7 +1396,7 @@ class VoiceCoordinator:
                     call,
                     f"Okay, I've moved the {decision.source_room} conversation here to {call.room_id}.",
                     channel="speakable",
-                    delegation_id=None,
+                    delegation_id=settled.delegation_id,
                 )
             return True
 
@@ -1399,7 +1434,7 @@ class VoiceCoordinator:
                         call,
                         f"Okay, we're back on your previous {call.room_id} conversation.",
                         channel="speakable",
-                        delegation_id=None,
+                        delegation_id=settled.delegation_id,
                     )
                 return True
 
@@ -1414,7 +1449,7 @@ class VoiceCoordinator:
                 call,
                 notice,
                 channel="speakable",
-                delegation_id=None,
+                delegation_id=settled.delegation_id,
             )
             await self._broadcast_room_status()
             return True
@@ -1469,6 +1504,10 @@ class VoiceCoordinator:
             not call.closed
             and self._active_call is call
             and call.active_turn_seq == turn_seq
+            and (
+                call.active_delegation_id == settled.delegation_id
+                or call.assistant_streaming_started
+            )
             and call.state != "speaking"
         ):
             await self._set_state(call, "thinking")
@@ -1530,6 +1569,9 @@ class VoiceCoordinator:
                     ):
                         return
 
+                    if ev.method == "gateway.disconnected":
+                        raise HermesRpcError("Hermes gateway WebSocket disconnected")
+
                     # Strict per-event session isolation: never process or speak events belonging
                     # to a disconnected room or displaced/handed-off Hermes thread.
                     if not self._matches_call_session(
@@ -1583,12 +1625,16 @@ class VoiceCoordinator:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            logger.warning("Hermes delegation failed for room %s: %s", call.room_id, exc)
+            safe_exc = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            logger.warning("Hermes delegation failed for room %s: %s", call.room_id, safe_exc)
             if not call.closed and call.speech_generation == turn_speech_gen:
+                code = _classify_alert(exc)
                 await self._send_json(
                     call.sink,
-                    {"type": "alert", "code": _classify_alert(exc), "message": str(exc)},
+                    {"type": "alert", "code": code, "message": _safe_alert_message(code)},
                 )
+                if call.state == "thinking":
+                    await self._set_state(call, "listening")
         finally:
             submitted_event.set()
             if call.active_turn_seq == turn_seq:
@@ -1616,7 +1662,8 @@ class VoiceCoordinator:
                 execution_generation=call.active_execution_generation,
             )
         except HermesRpcError as exc:
-            logger.warning("session.steer failed for room %s: %s", call.room_id, exc)
+            safe_exc = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            logger.warning("session.steer failed for room %s: %s", call.room_id, safe_exc)
 
     async def redirect_active_delegation(self, room_id: str, text: str) -> None:
         """Redirect an active Hermes turn (generation-fenced) and flush stale speech."""
@@ -1639,6 +1686,11 @@ class VoiceCoordinator:
 
     async def _perform_barge_in(self, call: _ActiveCall, *, source: str) -> None:
         """Immediately flush room playback, drop stale speech generations, and interrupt Hermes."""
+        is_progress_update_barge_in = (
+            source == "input_transcript"
+            and call.active_delegation_id is not None
+            and not call.assistant_streaming_started
+        )
         call.assistant_streaming_started = False
 
         if call.voice_conn is not None:
@@ -1647,7 +1699,23 @@ class VoiceCoordinator:
         await self._send_json(call.sink, {"type": "playback_flush"})
 
         has_pending_req = getattr(self._policy, "has_pending_server_request", None)
-        if callable(has_pending_req) and has_pending_req():
+        pending_req_active = False
+        if callable(has_pending_req):
+            try:
+                pending_req_active = bool(has_pending_req(call.call_id))
+            except TypeError:
+                pending_req_active = bool(has_pending_req())
+        if pending_req_active:
+            if call.state in ("speaking", "thinking"):
+                await self._set_state(call, "listening")
+            await self._policy.on_barge_in(_CallControlAdapter(self, call), source=source)
+            return
+
+        if is_progress_update_barge_in:
+            # User spoke over a Voice progress update while Hermes is still running a slow
+            # Delegation (answer streaming has not started). Flush local playback and switch
+            # to listening WITHOUT calling session.interrupt so the slow work continues and
+            # can be steered via aside.
             if call.state in ("speaking", "thinking"):
                 await self._set_state(call, "listening")
             await self._policy.on_barge_in(_CallControlAdapter(self, call), source=source)
@@ -1711,10 +1779,13 @@ class VoiceCoordinator:
         cleaned = text.strip()
         if not cleaned:
             return False
-        if channel == "speakable":
-            call.voice_conn.send_speakable(cleaned, delegation_id=delegation_id)
-        else:
-            call.voice_conn.send_commentary(cleaned, delegation_id=delegation_id)
+        try:
+            if channel == "speakable":
+                call.voice_conn.send_speakable(cleaned, delegation_id=delegation_id)
+            else:
+                call.voice_conn.send_commentary(cleaned, delegation_id=delegation_id)
+        except VoiceConnectionError:
+            return False
         return True
 
     async def _set_state(self, call: _ActiveCall, new_state: RoomCallState) -> None:

@@ -27,6 +27,7 @@ from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.hermes.models import VoiceLiveStatus
 from hermes_voice_bridge.voice.audio import PcmOutputResampler, QueuedPcmAudioTrack
 from hermes_voice_bridge.voice.frameless_bidi import (
+    SessionClosedEvent,
     VoiceWireEvent,
     WireErrorEvent,
     decode_wire_event,
@@ -47,7 +48,8 @@ DEFAULT_DEVELOPER_PERSONA = (
     "You are the conversational Voice of Hermes, not a separate assistant and never ChatGPT. "
     "Speak naturally and concisely for the Hermes Agent. Handle brief greetings, acknowledgements, "
     "and clarifications directly. Delegate all substantive questions, factual queries, memory "
-    "lookups, and tool actions to the Hermes Agent."
+    "lookups, tool actions, and requests to continue another room's conversation or return to "
+    "a previous conversation to the Hermes Agent."
 )
 
 WireEventCallback = Callable[[VoiceWireEvent], Awaitable[None] | None]
@@ -215,6 +217,7 @@ class GptLiveConnection(LiveVoiceConnection):
         event_queue: asyncio.Queue[VoiceWireEvent],
         output_audio_queue: asyncio.Queue[bytes],
         inbound_audio_tasks: set[asyncio.Task[None]],
+        on_local_close: Callable[[], None] | None = None,
     ) -> None:
         self._session_id = session_id
         self._protocol = protocol
@@ -225,6 +228,7 @@ class GptLiveConnection(LiveVoiceConnection):
         self._event_queue = event_queue
         self._output_audio_queue = output_audio_queue
         self._inbound_audio_tasks = inbound_audio_tasks
+        self._on_local_close = on_local_close
         self._closed = False
 
     @property
@@ -312,6 +316,8 @@ class GptLiveConnection(LiveVoiceConnection):
         if self._closed:
             return
         self._closed = True
+        if self._on_local_close is not None:
+            self._on_local_close()
 
         # Best-effort graceful frameless_bidi close before shutting down transport.
         if self._channel.readyState == "open":
@@ -401,6 +407,18 @@ class GptLiveEngine(VoiceEngine):
         )
         inbound_audio_tasks: set[asyncio.Task[None]] = set()
         channel_open = asyncio.Event()
+        closed_emitted = False
+
+        def _mark_closed_emitted() -> None:
+            nonlocal closed_emitted
+            closed_emitted = True
+
+        def _emit_connection_lost() -> None:
+            nonlocal closed_emitted
+            if closed_emitted:
+                return
+            closed_emitted = True
+            event_queue.put_nowait(SessionClosedEvent(reason="connection_lost", raw={}))
 
         pc.addTrack(outbound_track)
         channel = pc.createDataChannel(OAI_EVENTS_CHANNEL_LABEL)
@@ -408,6 +426,15 @@ class GptLiveEngine(VoiceEngine):
         @channel.on("open")
         def _on_channel_open() -> None:
             channel_open.set()
+
+        @channel.on("close")
+        def _on_channel_close() -> None:
+            _emit_connection_lost()
+
+        @pc.on("connectionstatechange")
+        def _on_connection_state_change() -> None:
+            if pc.connectionState in ("failed", "closed"):
+                _emit_connection_lost()
 
         @channel.on("message")
         def _on_channel_message(message: str | bytes) -> None:
@@ -419,6 +446,8 @@ class GptLiveEngine(VoiceEngine):
                 )
                 return
             if decoded is not None:
+                if isinstance(decoded, SessionClosedEvent):
+                    _mark_closed_emitted()
                 event_queue.put_nowait(decoded)
 
         @pc.on("track")
@@ -479,6 +508,7 @@ class GptLiveEngine(VoiceEngine):
                 event_queue=event_queue,
                 output_audio_queue=output_audio_queue,
                 inbound_audio_tasks=inbound_audio_tasks,
+                on_local_close=_mark_closed_emitted,
             )
         except BaseException:
             outbound_track.stop()

@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 import aiohttp
 
 from hermes_voice_bridge.config import BridgeConfig
-from hermes_voice_bridge.errors import HermesRpcError
+from hermes_voice_bridge.errors import HermesRpcError, sanitize_sensitive_text
 from hermes_voice_bridge.hermes.models import (
     HermesEvent,
     HermesServerRequest,
@@ -74,7 +74,11 @@ class HermesClient:
         return self._ready_payload
 
     async def __aenter__(self) -> HermesClient:
-        await self.connect()
+        try:
+            await self.connect()
+        except BaseException:
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, *_: object) -> None:
@@ -109,7 +113,8 @@ class HermesClient:
             ) as resp:
                 data = await self._parse_json_response(resp, endpoint="voice-live/status")
         except aiohttp.ClientError as exc:
-            raise HermesRpcError(f"Failed to query voice-live status: {exc}") from exc
+            safe_detail = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            raise HermesRpcError(f"Failed to query voice-live status: {safe_detail}") from None
         return VoiceLiveStatus.from_dict(data)
 
     async def create_voice_live_session(
@@ -135,7 +140,8 @@ class HermesClient:
             ) as resp:
                 data = await self._parse_json_response(resp, endpoint="voice-live/session")
         except aiohttp.ClientError as exc:
-            raise HermesRpcError(f"Failed to create voice-live session: {exc}") from exc
+            safe_detail = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            raise HermesRpcError(f"Failed to create voice-live session: {safe_detail}") from None
         return VoiceLiveSessionResponse.from_dict(data)
 
     async def _parse_json_response(
@@ -146,8 +152,9 @@ class HermesClient:
     ) -> dict[str, Any]:
         text = await resp.text()
         if resp.status >= 400:
+            safe_body = sanitize_sensitive_text(text, self._config.hermes_session_token)
             raise HermesRpcError(
-                f"Hermes REST {endpoint} returned HTTP {resp.status}: {text}",
+                f"Hermes REST {endpoint} returned HTTP {resp.status}: {safe_body}",
                 code=resp.status,
             )
         try:
@@ -184,8 +191,20 @@ class HermesClient:
 
         try:
             self._ws = await session.ws_connect(ws_url, heartbeat=30.0)
+        except aiohttp.WSServerHandshakeError as exc:
+            safe_reason = sanitize_sensitive_text(
+                str(exc.message or ""), self._config.hermes_session_token
+            )
+            detail = f"HTTP {exc.status}: {safe_reason}" if safe_reason else f"HTTP {exc.status}"
+            raise HermesRpcError(
+                f"Failed to connect to Hermes WebSocket ({detail})",
+                code=exc.status,
+            ) from None
         except aiohttp.ClientError as exc:
-            raise HermesRpcError(f"Failed to connect to Hermes WebSocket: {exc}") from exc
+            safe_detail = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            raise HermesRpcError(
+                f"Failed to connect to Hermes WebSocket: {safe_detail}"
+            ) from None
 
         self._reader_task = asyncio.create_task(self._reader_loop(), name="hermes-ws-reader")
         try:
@@ -197,7 +216,8 @@ class HermesClient:
         if self._ws_closed_error is not None:
             err = self._ws_closed_error
             await self._close_ws()
-            raise HermesRpcError(f"Hermes WebSocket closed before ready: {err}") from err
+            safe_err = sanitize_sensitive_text(str(err), self._config.hermes_session_token)
+            raise HermesRpcError(f"Hermes WebSocket closed before ready: {safe_err}") from None
 
         await self.request("client.capabilities", {"server_requests": True})
         return self._ready_payload or {}
@@ -472,9 +492,20 @@ class HermesClient:
                 if self._ws_closed_error is None:
                     self._ws_closed_error = HermesRpcError("WebSocket closed before gateway.ready")
                 self._ready_event.set()
-            self._fail_pending_rpcs(
+            disconnect_err = (
                 self._ws_closed_error or HermesRpcError("Hermes WebSocket disconnected")
             )
+            self._fail_pending_rpcs(disconnect_err)
+            reason = sanitize_sensitive_text(
+                str(disconnect_err), self._config.hermes_session_token
+            )
+            disconnect_event = HermesEvent(
+                method="gateway.disconnected",
+                params={"reason": reason},
+                session_id=None,
+            )
+            for _filter_session_id, queue in list(self._event_queues):
+                queue.put_nowait(disconnect_event)
 
     async def _handle_ws_text(self, raw: str) -> None:
         try:

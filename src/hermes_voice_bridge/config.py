@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -46,7 +46,7 @@ class BridgeConfig:
     """Configuration for the headless voice bridge."""
 
     hermes_base_url: str = DEFAULT_HERMES_BASE_URL
-    hermes_session_token: str = ""
+    hermes_session_token: str = field(default="", repr=False)
     hermes_profile: str | None = None
     bridge_host: str = DEFAULT_BRIDGE_HOST
     bridge_port: int = DEFAULT_BRIDGE_PORT
