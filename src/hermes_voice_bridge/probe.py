@@ -16,7 +16,7 @@ from dataclasses import replace
 from typing import Any
 
 from hermes_voice_bridge.config import BridgeConfig
-from hermes_voice_bridge.errors import BridgeError
+from hermes_voice_bridge.errors import BridgeError, HermesRpcError, sanitize_sensitive_text
 from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.voice.audio import generate_pcm16_tone
 from hermes_voice_bridge.voice.engine import GptLiveEngine, VoiceSessionContext
@@ -150,6 +150,8 @@ async def run_probe(
                     if remaining <= 0:
                         raise TimeoutError("Timed out waiting for Hermes message.complete")
                     ev = await asyncio.wait_for(event_queue.get(), timeout=remaining)
+                    if ev.method == "gateway.disconnected":
+                        raise HermesRpcError("Hermes gateway WebSocket disconnected")
                     if ev.method == "message.delta":
                         delta = ev.params.get("delta") or ev.params.get("text") or ""
                         if isinstance(delta, str):
@@ -212,7 +214,8 @@ async def run_probe(
             report["closed_cleanly"] = True
             report["ok"] = True
         except Exception as exc:
-            report["error"] = f"{type(exc).__name__}: {exc}"
+            safe_exc = sanitize_sensitive_text(str(exc), config.hermes_session_token)
+            report["error"] = f"{type(exc).__name__}: {safe_exc}"
         finally:
             if voice_conn is not None:
                 await voice_conn.close()

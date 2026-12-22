@@ -47,6 +47,10 @@ DEFAULT_PROGRESS_POLL_INTERVAL_S = 0.25
 DEFAULT_FAREWELL_SETTLE_S = 1.6
 DEFAULT_FAREWELL_FALLBACK_HANGUP_S = 4.0
 DEFAULT_APPROVAL_CHOICES: tuple[str, ...] = ("once", "session", "always", "deny")
+ALLOWED_APPROVAL_CHOICES: frozenset[str] = frozenset(
+    {"once", "session", "always", "allow", "approve", "yes"}
+)
+_DENY_APPROVAL_CHOICES: frozenset[str] = frozenset({"deny", "reject", "no", "cancel"})
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -93,7 +97,9 @@ class _PendingServerRequest:
 class _CallResilienceState:
     floor: VoiceFloor
     cadence: ProgressCadence
+    call_id: int | None = None
     closed: bool = False
+    user_speech_seq: int = 0
     progress_wake: asyncio.Event = field(default_factory=asyncio.Event)
     progress_task: asyncio.Task[None] | None = None
     silence_task: asyncio.Task[None] | None = None
@@ -278,6 +284,7 @@ class VoiceResiliencePolicy:
         self._farewell_fallback_hangup_s = farewell_fallback_hangup_s
         self._clock = clock
 
+        self._states: dict[int, _CallResilienceState] = {}
         self._state: _CallResilienceState | None = None
 
     @property
@@ -292,12 +299,30 @@ class VoiceResiliencePolicy:
     def cadence(self) -> ProgressCadence | None:
         return self._state.cadence if self._state is not None else None
 
-    def has_pending_server_request(self) -> bool:
+    def has_pending_server_request(self, call_id: int | None = None) -> bool:
         """Return True while an Approval or Clarify request is awaiting the user's spoken reply."""
-        return self._state is not None and not self._state.closed and self._state.pending_request is not None
+        state = self._states.get(call_id) if call_id is not None else self._state
+        return state is not None and not state.closed and state.pending_request is not None
 
-    def _new_call_state(self) -> _CallResilienceState:
+    @staticmethod
+    def _call_id_for(ctrl: CoordinatorControl) -> int | None:
+        cid = getattr(ctrl, "call_id", None)
+        return cid if isinstance(cid, int) else None
+
+    @staticmethod
+    def _has_pending_delegation(ctrl: CoordinatorControl) -> bool:
+        return bool(getattr(ctrl, "has_pending_delegation", False))
+
+    def _state_for(self, ctrl: CoordinatorControl) -> _CallResilienceState | None:
+        cid = self._call_id_for(ctrl)
+        state = self._states.get(cid) if cid is not None else self._state
+        if state is None or state.closed:
+            return None
+        return state
+
+    def _new_call_state(self, *, call_id: int | None = None) -> _CallResilienceState:
         return _CallResilienceState(
+            call_id=call_id,
             floor=VoiceFloor(
                 user_active_s=self._user_active_s,
                 quiet_after_mouth_s=self._quiet_after_mouth_s,
@@ -313,13 +338,35 @@ class VoiceResiliencePolicy:
         )
 
     async def on_connection_opened(self, ctrl: CoordinatorControl) -> None:
-        if self._state is not None:
-            await self._cleanup_state(self._state)
-        self._state = self._new_call_state()
+        cid = self._call_id_for(ctrl)
+        stale_states: list[_CallResilienceState] = []
+        for existing_id, existing_state in list(self._states.items()):
+            if existing_id != cid:
+                self._states.pop(existing_id, None)
+                stale_states.append(existing_state)
+        if self._state is not None and (cid is None or self._state.call_id != cid):
+            if self._state not in stale_states:
+                stale_states.append(self._state)
+
+        new_state = self._new_call_state(call_id=cid)
+        if cid is not None:
+            self._states[cid] = new_state
+        self._state = new_state
+
+        for stale in stale_states:
+            await self._cleanup_state(stale)
 
     async def on_connection_closed(self, ctrl: CoordinatorControl, reason: str) -> None:
-        state = self._state
-        self._state = None
+        cid = self._call_id_for(ctrl)
+        if cid is not None:
+            state = self._states.pop(cid, None)
+            if state is None:
+                return
+            if self._state is state:
+                self._state = None
+        else:
+            state = self._state
+            self._state = None
         if state is not None:
             # Clean up timers/tasks ONLY. Never call session.interrupt and never approve/cancel
             # any open Hermes Approval or Clarify request.
@@ -333,9 +380,9 @@ class VoiceResiliencePolicy:
         Never approves, denies, or cancels any pending Approval/Clarify from the displaced thread;
         Hermes retains it in its originating thread.
         """
-        _ = (ctrl, previous_session_id)
-        state = self._state
-        if state is None or state.closed:
+        _ = previous_session_id
+        state = self._state_for(ctrl)
+        if state is None:
             return
         await self._stop_progress_task(state)
         state.cadence.stop()
@@ -356,9 +403,11 @@ class VoiceResiliencePolicy:
         return isinstance(stored_sid, str) and incoming_session_id == stored_sid
 
     async def on_user_speech(self, ctrl: CoordinatorControl, event: InputTranscriptEvent) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
+
+        state.user_speech_seq += 1
 
         # User activity cancels silence timeout and any pending farewell hangup.
         self._cancel_silence_timer(state)
@@ -372,26 +421,30 @@ class VoiceResiliencePolicy:
             )
 
         # Accumulate non-delegated user utterances (for farewells, or for an open server
-        # request when no Delegation is active).
+        # request when no Delegation is active). Suppress while a delegation settle hold is pending.
         text = event.text.strip()
-        if text and ctrl.active_delegation_id is None:
+        if self._has_pending_delegation(ctrl):
+            self._clear_idle_utterance(state)
+        elif text and ctrl.active_delegation_id is None:
             state.idle_user_fragments.append(text)
             self._schedule_idle_utterance_settle(ctrl, state)
 
     async def on_assistant_speech(
         self, ctrl: CoordinatorControl, event: OutputTranscriptEvent
     ) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
 
         self._cancel_silence_timer(state)
         state.floor.on_assistant_speech()
 
-        # If the Voice started responding directly to an idle user utterance (no active
+        # If the Voice started responding directly to an idle user utterance (no active or pending
         # Delegation and no pending Approval/Clarify), classify that settled utterance now
         # so farewell detection completes before or alongside goodbye playback.
-        if (
+        if self._has_pending_delegation(ctrl):
+            self._clear_idle_utterance(state)
+        elif (
             state.idle_user_fragments
             and ctrl.active_delegation_id is None
             and state.pending_request is None
@@ -401,16 +454,19 @@ class VoiceResiliencePolicy:
                 self._start_farewell_classification(ctrl, state, utterance)
 
     async def on_playback_done(self, ctrl: CoordinatorControl) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
 
+        speech_seq = state.user_speech_seq
         state.floor.on_playback_done()
         state.progress_wake.set()
 
         # If a non-delegated utterance is still pending farewell classification, flush/await it
         # before deciding whether to hang up or start the silence timer.
-        if (
+        if self._has_pending_delegation(ctrl):
+            self._clear_idle_utterance(state)
+        elif (
             state.idle_user_fragments
             and ctrl.active_delegation_id is None
             and state.pending_request is None
@@ -427,7 +483,7 @@ class VoiceResiliencePolicy:
             except Exception:
                 logger.exception("Farewell classification task failed")
 
-        if state.closed:
+        if state.closed or state.user_speech_seq != speech_seq:
             return
 
         if state.pending_farewell_hangup:
@@ -444,19 +500,20 @@ class VoiceResiliencePolicy:
             self._start_silence_timer(ctrl, state)
             return
 
-        # During an active Delegation (without a pending Approval/Clarify), progress updates
-        # NEVER start the silence timer.
-        if ctrl.active_delegation_id is not None:
+        # During an active or pending Delegation (without a pending Approval/Clarify), progress
+        # updates NEVER start the silence timer.
+        if ctrl.active_delegation_id is not None or self._has_pending_delegation(ctrl):
             return
 
         # Idle after assistant answer finished playing -> start silence hangup timer.
         self._start_silence_timer(ctrl, state)
 
     async def on_barge_in(self, ctrl: CoordinatorControl, *, source: str) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
 
+        state.user_speech_seq += 1
         self._cancel_silence_timer(state)
         self._cancel_farewell_pending(state)
         state.floor.on_barge_in()
@@ -470,8 +527,8 @@ class VoiceResiliencePolicy:
         is_aside: bool,
         delegation_id: str | None,
     ) -> bool:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return False
 
         # Any coordinator-settled utterance supersedes local idle utterance buffering.
@@ -487,8 +544,8 @@ class VoiceResiliencePolicy:
     async def on_delegation_started(
         self, ctrl: CoordinatorControl, delegation: SettledDelegation
     ) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
 
         self._cancel_silence_timer(state)
@@ -508,8 +565,8 @@ class VoiceResiliencePolicy:
     async def on_delegation_completed(
         self, ctrl: CoordinatorControl, delegation_id: str, reply_text: str
     ) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
 
         await self._stop_progress_task(state)
@@ -518,8 +575,8 @@ class VoiceResiliencePolicy:
         # Do NOT start the silence timer here; wait for on_playback_done.
 
     async def on_hermes_event(self, ctrl: CoordinatorControl, event: HermesEvent) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
         if not self._matches_active_session(ctrl, event.session_id):
             return
@@ -535,8 +592,8 @@ class VoiceResiliencePolicy:
     async def on_server_request(
         self, ctrl: CoordinatorControl, request: HermesServerRequest
     ) -> None:
-        state = self._state
-        if state is None or state.closed:
+        state = self._state_for(ctrl)
+        if state is None:
             return
 
         if request.method not in ("approval", "clarify"):
@@ -686,6 +743,9 @@ class VoiceResiliencePolicy:
                 await asyncio.sleep(self._farewell_settle_s)
             if state.closed or ctrl.active_delegation_id is not None:
                 return
+            if self._has_pending_delegation(ctrl):
+                self._clear_idle_utterance(state)
+                return
             utterance = self._pop_idle_utterance(state)
             if not utterance:
                 return
@@ -745,7 +805,12 @@ class VoiceResiliencePolicy:
             logger.debug("Farewell llm.oneshot failed: %s", exc)
             return
 
-        if state.closed or ctrl.active_delegation_id is not None or state.pending_request is not None:
+        if (
+            state.closed
+            or ctrl.active_delegation_id is not None
+            or self._has_pending_delegation(ctrl)
+            or state.pending_request is not None
+        ):
             return
 
         parsed = _parse_json_object(result)
@@ -848,8 +913,8 @@ class VoiceResiliencePolicy:
                     break
 
         normalized_choices = {c.lower(): c for c in pending.choices}
-        deny_choices = {"deny", "reject", "no", "cancel"} & set(normalized_choices.keys())
-        approval_choices = set(normalized_choices.keys()) - deny_choices - {"ambiguous"}
+        deny_choices = _DENY_APPROVAL_CHOICES & set(normalized_choices.keys())
+        approval_choices = ALLOWED_APPROVAL_CHOICES & set(normalized_choices.keys())
 
         if raw_decision in deny_choices:
             chosen = normalized_choices[raw_decision]

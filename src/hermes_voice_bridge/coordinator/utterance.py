@@ -248,6 +248,14 @@ class UtteranceAccumulator:
             return None
 
         now = self._clock()
+        if (
+            self._pending_delegation is None
+            and self._active_delegation_id is None
+            and self._pending_user_fragments
+        ):
+            self._pending_user_fragments.clear()
+            self._current_user_utterance_id = self._allocate_utterance_id("user")
+
         if self._history and self._history[-1].speaker != "assistant":
             self._current_assistant_utterance_id = self._allocate_utterance_id("assistant")
 

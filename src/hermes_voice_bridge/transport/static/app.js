@@ -7,6 +7,7 @@
   "use strict";
 
   const TARGET_SAMPLE_RATE = 24000;
+  const PLAYBACK_DONE_DEBOUNCE_MS = 300;
   const DEFAULT_ROOMS = {
     kitchen: "kitchen-sim",
     office: "office-sim",
@@ -42,10 +43,12 @@
 
   // Web Audio capture & playback state (ephemeral in-memory only).
   let audioCtx = null;
+  let workletLoaded = false;
   let micStream = null;
   let micSourceNode = null;
   let captureNode = null;
   let nextPlayTime = 0;
+  let playbackDoneTimer = null;
   const activePlaybackSources = new Set();
 
   function getOrCreateRoomRecord(roomId, defaultDeviceId) {
@@ -249,7 +252,15 @@
     }
   }
 
+  function cancelPlaybackDoneTimer() {
+    if (playbackDoneTimer !== null) {
+      clearTimeout(playbackDoneTimer);
+      playbackDoneTimer = null;
+    }
+  }
+
   function flushPlayback() {
+    cancelPlaybackDoneTimer();
     for (const source of activePlaybackSources) {
       try {
         source.onended = null;
@@ -267,6 +278,7 @@
     if (!arrayBuffer || arrayBuffer.byteLength < 2) {
       return;
     }
+    cancelPlaybackDoneTimer();
     const ctx = ensureAudioContext();
     const int16 = new Int16Array(arrayBuffer);
     const audioBuffer = ctx.createBuffer(1, int16.length, TARGET_SAMPLE_RATE);
@@ -286,12 +298,19 @@
     activePlaybackSources.add(source);
     source.onended = () => {
       activePlaybackSources.delete(source);
-      const rec = roomSessions.get(roomId);
-      if (activePlaybackSources.size === 0 && rec && rec.ws && rec.ws.readyState === WebSocket.OPEN) {
+      if (activePlaybackSources.size === 0) {
         nextPlayTime = 0;
-        if (rec.state === "speaking") {
-          rec.ws.send(JSON.stringify({ type: "playback_done" }));
-        }
+        cancelPlaybackDoneTimer();
+        playbackDoneTimer = setTimeout(() => {
+          playbackDoneTimer = null;
+          if (activePlaybackSources.size !== 0) {
+            return;
+          }
+          const rec = roomSessions.get(roomId);
+          if (rec && rec.ws && rec.ws.readyState === WebSocket.OPEN && rec.state === "speaking") {
+            rec.ws.send(JSON.stringify({ type: "playback_done" }));
+          }
+        }, PLAYBACK_DONE_DEBOUNCE_MS);
       }
     };
     source.start(startAt);
@@ -316,7 +335,10 @@
     micSourceNode = ctx.createMediaStreamSource(micStream);
 
     if (ctx.audioWorklet) {
-      await ctx.audioWorklet.addModule("/static/audio-worklet.js");
+      if (!workletLoaded) {
+        await ctx.audioWorklet.addModule("/static/audio-worklet.js");
+        workletLoaded = true;
+      }
       const workletNode = new AudioWorkletNode(ctx, "pcm24k-capture-processor");
       workletNode.port.onmessage = (event) => {
         const rec = micRoomId ? roomSessions.get(micRoomId) : null;
