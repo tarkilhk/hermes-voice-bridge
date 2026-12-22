@@ -187,6 +187,7 @@ body {
 }
 
 #rooms-heading:focus,
+#options-heading:focus,
 #inspector-heading:focus {
   outline: none;
 }
@@ -448,6 +449,24 @@ body {
   display: flex;
   align-items: center;
   gap: var(--space-3);
+}
+
+.eq-brand-btn {
+  min-height: 44px;
+  padding: var(--space-1) var(--space-2);
+  margin-left: calc(var(--space-2) * -1);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.eq-brand-btn:hover {
+  background-color: rgba(255, 255, 255, 0.06);
 }
 
 .eq-title {
@@ -727,7 +746,8 @@ body {
   min-width: 0;
 }
 
-.inspector-panel .aperture {
+.inspector-body .aperture,
+.aperture.aperture-block {
   flex-direction: column;
   align-items: stretch;
   gap: var(--space-1);
@@ -1037,8 +1057,14 @@ body {
 }
 
 /* =========================================================================
-   4. Unified Options Menu (Theme Switch + Section Tabs)
+   4. Dedicated Full-Width Options Screen & Rail Navigation
    ========================================================================= */
+
+.rail-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
 
 .rail-badge {
   display: inline-flex;
@@ -1061,16 +1087,70 @@ body {
   box-shadow: inset 0 -2px 0 var(--gold);
 }
 
-.options-theme-row {
+.options-screen {
+  background-color: var(--surface-solid);
   display: flex;
+  flex-direction: column;
+}
+
+.options-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.options-band {
+  padding: var(--space-6);
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.options-band:last-child {
+  border-bottom: 0;
+}
+
+.options-band-inline {
+  flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  background-color: var(--recessed);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius);
+  gap: var(--space-4);
+}
+
+.band-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.band-title {
+  margin: 0;
+  font-size: 1.125rem;
+  line-height: 1.5rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.options-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-6);
+}
+
+.options-grid-2:empty {
+  display: none;
+}
+
+.sim-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--space-4);
+  max-width: 780px;
 }
 
 .theme-seg {
@@ -1079,14 +1159,14 @@ body {
   border: 1.5px solid var(--control-border);
   border-radius: var(--radius);
   overflow: hidden;
-  background-color: var(--surface-solid);
+  background-color: var(--recessed-solid);
   flex-shrink: 0;
 }
 
 .theme-seg-btn {
   min-height: 44px;
-  min-width: 68px;
-  padding: 0 var(--space-3);
+  min-width: 76px;
+  padding: 0 var(--space-4);
   border: 0;
   border-right: 1px solid var(--rule);
   background: transparent;
@@ -1111,60 +1191,6 @@ body {
   outline-offset: -3px;
   position: relative;
   z-index: 1;
-}
-
-.options-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-bottom: 1px solid var(--rule);
-  gap: 0;
-}
-
-.options-tab {
-  min-height: 44px;
-  padding: var(--space-2);
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--detail);
-  font-family: inherit;
-  font-size: 0.9375rem;
-  font-weight: 600;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1);
-}
-
-.options-tab:hover {
-  color: var(--text);
-  background-color: var(--row-hover);
-}
-
-.options-tab[aria-selected="true"] {
-  color: var(--text);
-  border-bottom-color: var(--gold-ui);
-}
-
-.options-tab:focus-visible {
-  outline: 2px solid var(--action);
-  outline-offset: -3px;
-}
-
-.tab-count {
-  font-size: 0.75rem;
-  padding: 1px 5px;
-  border-radius: 2px;
-  background-color: var(--recessed-solid);
-  border: 1px solid var(--rule);
-  color: var(--text);
-}
-
-.options-subpanel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
 }
 
 /* =========================================================================
@@ -1435,10 +1461,16 @@ body {
 
   .eq-rail,
   .house-bar,
+  .options-band,
   .inspector-banner,
   .inspector-body {
     padding-left: var(--space-4);
     padding-right: var(--space-4);
+  }
+
+  .options-grid-2,
+  .sim-form-grid {
+    grid-template-columns: 1fr;
   }
 
   .col-head {

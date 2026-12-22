@@ -60,10 +60,9 @@ Build on a `4 px` grid with **sharp, boxy hardware geometry**: `0–2 px` chassi
 
 Avoid floating rounded cards on gray backdrops and avoid modal overlay drawers for everyday room inspection:
 
-1. **Dark Equipment Top Rail (`56–62 px`):** Anchors `icon.svg`, title, live WebSocket indicator, Hermes Gateway & GPT-Live Voice latency readouts, a single **`Options`** trigger (with a gold count badge when unpaired speakers are discovered) and `Sign out`. Closed by a subtle `1 px` left-to-right Aurora Gold horizon sheen (`#D49A18 → transparent`).
-2. **House Summary Sub-bar:** Room count, aggregate cloud-mic sending status, `Check connections` and `Refresh status`.
-3. **Airy 1-Glance Channel Rack (default):** Full-width horizontal speaker rows divided by `1 px` hairlines with aligned columns (`Channel / Room | Voice State | Cloud Microphone | Device`). Every speaker's Cloud Mic Aperture aligns vertically down the page for one-glance privacy auditing, with no persistent bottom footer bar cluttering the room list.
-4. **Flush `1 px` Split-Pane Workbench (on demand):** Clicking any room row splits the chassis along a `1 px` vertical seam to open the live **Device Inspector**; clicking **`Options`** opens the unified **Options** menu inline (Light/Dark appearance switch + tabbed **Speakers**, **Timeouts**, and **Connections** sections). `Close ×` or `Esc` returns to the wide 1-glance rack.
+1. **Dark Equipment Top Rail (`56–62 px`):** Anchors the clickable `icon.svg` + title home button (returns to Rooms and closes any open inspector), live WebSocket indicator, Hermes Gateway & GPT-Live Voice latency readouts, **`Options`** (with a gold count badge when unpaired speakers are discovered) and `Sign out`. Closed by a subtle `1 px` left-to-right Aurora Gold horizon sheen (`#D49A18 → transparent`).
+2. **Rooms Screen (primary):** House summary sub-bar (`Check connections`, `Refresh status`) over the full-width 1-glance Channel Rack (`Channel / Room | Voice State | Cloud Microphone | Device`). Clicking any room row splits the chassis cleanly along a `1 px` vertical seam to open the live **Device Inspector**; `Close ×` or `Esc` returns to the wide 1-glance rack.
+3. **Options Screen (dedicated view):** Full-width, hairline-separated settings screen housing **Appearance** (`Light | Dark`), **Bridge connections** (Hermes Gateway & GPT-Live Voice), **Independent timeouts** (live voice silence & room conversation window), and **Unpaired speakers** (LAN pairing & simulated discovery), with `← Back to rooms`.
 
 On narrow viewports (`≤ 760 px`), stack channel columns cleanly into readable rows and keep cloud microphone transmission permanently visible without opening details.
 

@@ -163,8 +163,7 @@
     feedState: "connecting",
     devices: [],
     discoveredDevices: [],
-    splitPanel: null, // null | "device" | "options"
-    optionsTab: "unpaired", // "unpaired" | "timeouts" | "diagnostics"
+    activeScreen: "rooms", // "rooms" | "options"
     selectedDeviceId: null,
     lastTriggerEl: null,
     drawerDirty: { room: false, volume: false, sensitivity: false },
@@ -192,11 +191,17 @@
 
     consoleShell: document.getElementById("console-shell"),
     consoleChassis: document.querySelector(".console-chassis"),
+    brandHomeBtn: document.getElementById("brand-home-btn"),
     optionsBtn: document.getElementById("options-btn"),
     optionsBadge: document.getElementById("options-badge"),
+    backToRoomsBtn: document.getElementById("back-to-rooms-btn"),
     signoutBtn: document.getElementById("signout-btn"),
     liveStatus: document.getElementById("live-status"),
     liveStatusText: document.getElementById("live-status-text"),
+
+    roomsScreen: document.getElementById("rooms-screen"),
+    optionsScreen: document.getElementById("options-screen"),
+    optionsHeading: document.getElementById("options-heading"),
 
     stripCloudSummary: document.getElementById("strip-cloud-summary"),
     checkConnectionsBtn: document.getElementById("check-connections-btn"),
@@ -218,17 +223,8 @@
     inspectorSubtitle: document.getElementById("inspector-subtitle"),
     closeInspectorBtn: document.getElementById("close-inspector-btn"),
 
-    panelDevice: document.getElementById("panel-device"),
-    panelOptions: document.getElementById("panel-options"),
     themeLightBtn: document.getElementById("theme-light-btn"),
     themeDarkBtn: document.getElementById("theme-dark-btn"),
-    tabUnpaired: document.getElementById("tab-unpaired"),
-    tabUnpairedCount: document.getElementById("tab-unpaired-count"),
-    tabTimeouts: document.getElementById("tab-timeouts"),
-    tabDiagnostics: document.getElementById("tab-diagnostics"),
-    optUnpaired: document.getElementById("opt-unpaired"),
-    optTimeouts: document.getElementById("opt-timeouts"),
-    optDiagnostics: document.getElementById("opt-diagnostics"),
 
     drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
@@ -339,8 +335,6 @@
     els.stripCloudSummary.className = "legend house-cloud-val";
     els.optionsBadge.textContent = "";
     els.optionsBadge.classList.add("hidden");
-    els.tabUnpairedCount.textContent = "0";
-    els.tabUnpairedCount.classList.add("hidden");
     hideAlert(els.globalFeedback);
     hideAlert(els.diagnosticsFeedback);
     hideAlert(els.discoveredFeedback);
@@ -400,6 +394,7 @@
       closeAdminSocket();
       stopFreshnessTimer();
       closeInspector(false);
+      setActiveScreen("rooms", false);
       state.devices = [];
       state.discoveredDevices = [];
       state.discoveredDrafts.clear();
@@ -453,7 +448,7 @@
     const cloud = effectiveCloudStatus(dev, nowMs);
     const roomHeading = dev.room_id || "Unassigned room";
     const deviceLabel = friendlyDeviceLabel(dev);
-    const isSelected = state.splitPanel === "device" && state.selectedDeviceId === dev.device_id;
+    const isSelected = state.selectedDeviceId === dev.device_id;
 
     row.classList.toggle("channel-selected", isSelected);
 
@@ -531,7 +526,7 @@
     const isEmpty = devices.length === 0;
     els.roomsEmpty.classList.toggle("hidden", !isEmpty);
     els.rackColHead.classList.toggle("hidden", isEmpty);
-    els.consoleChassis.classList.toggle("is-empty", isEmpty);
+    els.consoleChassis.classList.toggle("is-empty", isEmpty && state.activeScreen === "rooms");
     els.roomsCount.textContent =
       devices.length === 1 ? "1 PAIRED" : `${devices.length} PAIRED`;
 
@@ -570,7 +565,7 @@
 
     updateCloudStripSummary(sendingCount, unknownCount, devices.length);
 
-    if (state.splitPanel === "device" && state.selectedDeviceId) {
+    if (state.selectedDeviceId) {
       const idx = devices.findIndex((d) => d.device_id === state.selectedDeviceId);
       if (idx >= 0) {
         syncDeviceInspector(devices[idx], idx, false, nowMs);
@@ -580,60 +575,44 @@
     }
   }
 
-  function syncOptionsTrigger() {
-    const isOptionsOpen = state.splitPanel === "options";
-    els.optionsBtn.classList.toggle("btn-rail-active", isOptionsOpen);
-    els.optionsBtn.setAttribute("aria-expanded", isOptionsOpen ? "true" : "false");
-  }
+  function setActiveScreen(screen, moveFocus = true) {
+    state.activeScreen = screen === "options" ? "options" : "rooms";
+    const isOptions = state.activeScreen === "options";
 
-  function selectOptionsTab(tabName) {
-    state.optionsTab = tabName;
-    const tabs = [
-      ["unpaired", els.tabUnpaired, els.optUnpaired],
-      ["timeouts", els.tabTimeouts, els.optTimeouts],
-      ["diagnostics", els.tabDiagnostics, els.optDiagnostics],
-    ];
-    for (const [key, tabEl, panelEl] of tabs) {
-      const active = key === tabName;
-      tabEl.setAttribute("aria-selected", active ? "true" : "false");
-      panelEl.classList.toggle("hidden", !active);
-    }
-  }
+    els.roomsScreen.classList.toggle("hidden", isOptions);
+    els.optionsScreen.classList.toggle("hidden", !isOptions);
 
-  function showInspectorPanel(panelName, { optionsTab = null, moveFocus = true } = {}) {
-    state.splitPanel = panelName;
-    els.workbenchMain.classList.add("split-open");
-    els.inspector.classList.remove("hidden");
-
-    els.panelDevice.classList.toggle("hidden", panelName !== "device");
-    els.panelOptions.classList.toggle("hidden", panelName !== "options");
-
-    if (panelName === "options") {
-      els.inspectorEyebrow.textContent = "CONSOLE OPTIONS";
-      els.inspectorHeading.textContent = "Options";
-      els.inspectorSubtitle.textContent = "";
-      els.inspectorSubtitle.classList.add("hidden");
-      selectOptionsTab(optionsTab || state.optionsTab || "unpaired");
+    els.optionsBtn.classList.toggle("btn-rail-active", isOptions);
+    if (isOptions) {
+      els.optionsBtn.setAttribute("aria-current", "page");
+    } else {
+      els.optionsBtn.removeAttribute("aria-current");
     }
 
-    syncOptionsTrigger();
-    renderRooms();
-    if (moveFocus) els.inspectorHeading.focus();
+    els.consoleChassis.classList.toggle("is-empty", !isOptions && state.devices.length === 0);
+
+    if (moveFocus) {
+      (isOptions ? els.optionsHeading : els.roomsHeading).focus();
+    }
   }
 
   function openDeviceInspector(deviceId, triggerEl = null) {
     const idx = state.devices.findIndex((d) => d.device_id === deviceId);
     if (idx < 0) return;
-    if (state.splitPanel === "device" && state.selectedDeviceId === deviceId) {
+    if (state.selectedDeviceId === deviceId) {
       closeInspector(true);
       return;
     }
+    setActiveScreen("rooms", false);
     state.selectedDeviceId = deviceId;
     state.lastTriggerEl = triggerEl;
     state.drawerDirty = { room: false, volume: false, sensitivity: false };
     hideAlert(els.drawerFeedback);
+    els.workbenchMain.classList.add("split-open");
+    els.inspector.classList.remove("hidden");
     syncDeviceInspector(state.devices[idx], idx, true, Date.now());
-    showInspectorPanel("device", { moveFocus: true });
+    renderRooms();
+    els.inspectorHeading.focus();
   }
 
   function syncDeviceInspector(dev, index, force, nowMs) {
@@ -681,13 +660,11 @@
   function closeInspector(restoreFocus = true) {
     const returnEl = state.lastTriggerEl;
     const returnDeviceId = state.selectedDeviceId;
-    state.splitPanel = null;
     state.selectedDeviceId = null;
     state.lastTriggerEl = null;
     state.drawerDirty = { room: false, volume: false, sensitivity: false };
     els.workbenchMain.classList.remove("split-open");
     els.inspector.classList.add("hidden");
-    syncOptionsTrigger();
     renderRooms();
 
     if (restoreFocus) {
@@ -755,13 +732,9 @@
     if (items.length > 0) {
       els.optionsBadge.textContent = String(items.length);
       els.optionsBadge.classList.remove("hidden");
-      els.tabUnpairedCount.textContent = String(items.length);
-      els.tabUnpairedCount.classList.remove("hidden");
     } else {
       els.optionsBadge.textContent = "";
       els.optionsBadge.classList.add("hidden");
-      els.tabUnpairedCount.textContent = "0";
-      els.tabUnpairedCount.classList.add("hidden");
     }
 
     const existingMap = new Map();
@@ -1015,21 +988,14 @@
   els.themeLightBtn.addEventListener("click", () => applyTheme("light"));
   els.themeDarkBtn.addEventListener("click", () => applyTheme("dark"));
 
-  els.optionsBtn.addEventListener("click", () => {
-    if (state.splitPanel === "options") {
-      closeInspector(true);
-    } else {
-      state.selectedDeviceId = null;
-      state.lastTriggerEl = els.optionsBtn;
-      showInspectorPanel("options", { moveFocus: true });
-    }
+  els.brandHomeBtn.addEventListener("click", () => {
+    if (state.selectedDeviceId) closeInspector(false);
+    setActiveScreen("rooms", true);
   });
-
-  for (const tabBtn of [els.tabUnpaired, els.tabTimeouts, els.tabDiagnostics]) {
-    tabBtn.addEventListener("click", () => {
-      selectOptionsTab(tabBtn.dataset.optionsTab);
-    });
-  }
+  els.backToRoomsBtn.addEventListener("click", () => setActiveScreen("rooms", true));
+  els.optionsBtn.addEventListener("click", () => {
+    setActiveScreen(state.activeScreen === "options" ? "rooms" : "options", true);
+  });
 
   els.toggleTokenVis.addEventListener("click", () => {
     const showing = els.tokenInput.type === "text";
@@ -1077,18 +1043,12 @@
     setAuthenticated(false, true);
   });
 
-  els.checkConnectionsBtn.addEventListener("click", () => {
-    state.selectedDeviceId = null;
-    state.lastTriggerEl = els.checkConnectionsBtn;
-    showInspectorPanel("options", { optionsTab: "diagnostics", moveFocus: false });
-    runDiagnostics();
-  });
+  els.checkConnectionsBtn.addEventListener("click", runDiagnostics);
   els.panelCheckConnectionsBtn.addEventListener("click", runDiagnostics);
   els.refreshAllBtn.addEventListener("click", loadOverview);
 
   els.emptySimTrigger.addEventListener("click", () => {
-    state.lastTriggerEl = els.emptySimTrigger;
-    showInspectorPanel("options", { optionsTab: "unpaired", moveFocus: false });
+    setActiveScreen("options", false);
     els.simDetails.open = true;
     els.simDeviceId.focus();
   });
@@ -1110,7 +1070,7 @@
   els.closeInspectorBtn.addEventListener("click", () => closeInspector(true));
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.splitPanel) {
+    if (e.key === "Escape" && state.selectedDeviceId) {
       closeInspector(true);
     }
   });
