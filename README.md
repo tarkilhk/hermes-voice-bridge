@@ -1,3 +1,5 @@
+<a href="assets/icons/"><img align="right" src="assets/icons/icon.svg" width="96" height="96" alt="Hermes Voice Bridge icon set"></a>
+
 # Hermes Voice Bridge
 
 Talk to your existing Hermes agent through inexpensive, programmable speakers in different rooms. Each device listens locally for a wake word. Once activated, GPT-Live handles two-way speech and Hermes answers questions, uses tools and applies its usual approval policy. Home Assistant is optional.
