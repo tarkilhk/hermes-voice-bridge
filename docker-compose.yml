@@ -1,0 +1,24 @@
+services:
+  voice-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hermes-voice-bridge:dev
+    environment:
+      HERMES_BASE_URL: "${HERMES_BASE_URL:-http://host.docker.internal:8080}"
+      HERMES_SESSION_TOKEN: "${HERMES_SESSION_TOKEN:-}"
+      HERMES_PROFILE: "${HERMES_PROFILE:-}"
+      BRIDGE_HOST: "${BRIDGE_HOST:-0.0.0.0}"
+      BRIDGE_PORT: "${BRIDGE_PORT:-8765}"
+      SILENCE_TIMEOUT_S: "${SILENCE_TIMEOUT_S:-15}"
+      ROOM_INACTIVITY_TIMEOUT_S: "${ROOM_INACTIVITY_TIMEOUT_S:-1800}"
+      INJECT_DEVELOPER_PERSONA: "${INJECT_DEVELOPER_PERSONA:-true}"
+      VOICE_CONTEXT_MAX_CHARS: "${VOICE_CONTEXT_MAX_CHARS:-6000}"
+    ports:
+      - "${BRIDGE_PORT:-8765}:${BRIDGE_PORT:-8765}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped

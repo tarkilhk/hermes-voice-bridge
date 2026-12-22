@@ -1,0 +1,516 @@
+"""VoiceEngine abstraction and headless ChatGPT-subscription GptLiveEngine."""
+
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from aiortc import (
+    MediaStreamTrack,
+    RTCConfiguration,
+    RTCDataChannel,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
+from aiortc.mediastreams import MediaStreamError
+
+from hermes_voice_bridge.config import BridgeConfig
+from hermes_voice_bridge.errors import (
+    ProtocolViolationError,
+    SubscriptionAuthError,
+    VoiceConnectionError,
+)
+from hermes_voice_bridge.hermes.client import HermesClient
+from hermes_voice_bridge.hermes.models import VoiceLiveStatus
+from hermes_voice_bridge.voice.audio import PcmOutputResampler, QueuedPcmAudioTrack
+from hermes_voice_bridge.voice.frameless_bidi import (
+    VoiceWireEvent,
+    WireErrorEvent,
+    decode_wire_event,
+    encode_commentary_append,
+    encode_input_audio_pause,
+    encode_input_audio_resume,
+    encode_session_close,
+    encode_speakable_append,
+    serialize_wire_event,
+)
+
+REQUIRED_GPT_LIVE_AUTH = "subscription"
+REQUIRED_GPT_LIVE_SOURCE = "ChatGPT subscription"
+REQUIRED_WIRE_PROTOCOL = "frameless_bidi"
+OAI_EVENTS_CHANNEL_LABEL = "oai-events"
+
+DEFAULT_DEVELOPER_PERSONA = (
+    "You are the conversational Voice of Hermes, not a separate assistant and never ChatGPT. "
+    "Speak naturally and concisely for the Hermes Agent. Handle brief greetings, acknowledgements, "
+    "and clarifications directly. Delegate all substantive questions, factual queries, memory "
+    "lookups, and tool actions to the Hermes Agent."
+)
+
+WireEventCallback = Callable[[VoiceWireEvent], Awaitable[None] | None]
+AudioFrameCallback = Callable[[bytes], Awaitable[None] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceSessionContext:
+    """Room, device, and initial history context passed when opening a live voice connection."""
+
+    room_name: str | None = None
+    device_id: str | None = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+    developer_persona: str | None = None
+
+
+def build_initial_history(
+    context: VoiceSessionContext | None,
+    *,
+    inject_developer_persona: bool,
+) -> list[dict[str, Any]]:
+    """Build the ``history`` list for ``POST /api/audio/voice-live/session``.
+
+    When ``inject_developer_persona`` is True, prepends a ``developer`` message item
+    (mitigating Hermes PR #172944 where ``gpt-live-1.1-codex`` ignores ``session.instructions``)
+    carrying the Hermes Voice persona and room/device identity when present.
+    """
+    items: list[dict[str, Any]] = []
+    if inject_developer_persona:
+        base_persona = (
+            context.developer_persona
+            if context is not None and context.developer_persona
+            else DEFAULT_DEVELOPER_PERSONA
+        )
+        location_parts: list[str] = []
+        if context is not None and context.room_name:
+            location_parts.append(f"Room: {context.room_name}.")
+        if context is not None and context.device_id:
+            location_parts.append(f"Device: {context.device_id}.")
+        persona_text = (
+            f"{base_persona} {' '.join(location_parts)}" if location_parts else base_persona
+        )
+        items.append(
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": persona_text}],
+            }
+        )
+
+    if context is not None and context.history:
+        items.extend(dict(item) for item in context.history)
+    return items
+
+
+class LiveVoiceConnection(ABC):
+    """Abstract handle for an active two-way live voice connection."""
+
+    @property
+    @abstractmethod
+    def session_id(self) -> str: ...
+
+    @property
+    @abstractmethod
+    def protocol(self) -> str: ...
+
+    @property
+    @abstractmethod
+    def engine_name(self) -> str: ...
+
+    @property
+    @abstractmethod
+    def is_connected(self) -> bool: ...
+
+    @abstractmethod
+    def push_input_audio(self, pcm_bytes: bytes, *, pad_tail: bool = False) -> int: ...
+
+    @abstractmethod
+    def clear_input_audio(self) -> None: ...
+
+    @abstractmethod
+    def send_speakable(
+        self,
+        text: str,
+        delegation_id: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    @abstractmethod
+    def send_commentary(
+        self,
+        text: str,
+        delegation_id: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    @abstractmethod
+    def pause_input_audio(self) -> None: ...
+
+    @abstractmethod
+    def resume_input_audio(self) -> None: ...
+
+    @abstractmethod
+    async def next_event(self, *, timeout_s: float | None = None) -> VoiceWireEvent: ...
+
+    @abstractmethod
+    async def next_output_audio(self, *, timeout_s: float | None = None) -> bytes: ...
+
+    @abstractmethod
+    async def close(self) -> None: ...
+
+
+class VoiceEngine(ABC):
+    """Abstract interface decoupling room coordination & audio from the voice backend."""
+
+    name: str
+
+    @abstractmethod
+    async def check_preflight(self) -> VoiceLiveStatus:
+        """Verify voice engine readiness and fail closed if policy constraints are unmet."""
+
+    @abstractmethod
+    async def connect(
+        self,
+        context: VoiceSessionContext | None = None,
+    ) -> LiveVoiceConnection:
+        """Open a live voice connection."""
+
+
+def _put_bounded_drop_oldest(queue: asyncio.Queue[bytes], item: bytes) -> None:
+    if queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    queue.put_nowait(item)
+
+
+def _drain_queue(queue: asyncio.Queue[Any]) -> None:
+    while True:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+
+class GptLiveConnection(LiveVoiceConnection):
+    """Active headless WebRTC + ``oai-events`` ``frameless_bidi`` connection."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        protocol: str,
+        engine_name: str,
+        pc: RTCPeerConnection,
+        channel: RTCDataChannel,
+        outbound_track: QueuedPcmAudioTrack,
+        event_queue: asyncio.Queue[VoiceWireEvent],
+        output_audio_queue: asyncio.Queue[bytes],
+        inbound_audio_tasks: set[asyncio.Task[None]],
+    ) -> None:
+        self._session_id = session_id
+        self._protocol = protocol
+        self._engine_name = engine_name
+        self._pc = pc
+        self._channel = channel
+        self._outbound_track = outbound_track
+        self._event_queue = event_queue
+        self._output_audio_queue = output_audio_queue
+        self._inbound_audio_tasks = inbound_audio_tasks
+        self._closed = False
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def protocol(self) -> str:
+        return self._protocol
+
+    @property
+    def engine_name(self) -> str:
+        return self._engine_name
+
+    @property
+    def is_connected(self) -> bool:
+        return (
+            not self._closed
+            and self._channel.readyState == "open"
+            and self._pc.connectionState not in ("closed", "failed")
+        )
+
+    @property
+    def outbound_track(self) -> QueuedPcmAudioTrack:
+        return self._outbound_track
+
+    @property
+    def buffered_output_audio_frames(self) -> int:
+        return self._output_audio_queue.qsize()
+
+    def push_input_audio(self, pcm_bytes: bytes, *, pad_tail: bool = False) -> int:
+        if self._closed:
+            return 0
+        return self._outbound_track.push_pcm(pcm_bytes, pad_tail=pad_tail)
+
+    def clear_input_audio(self) -> None:
+        self._outbound_track.clear()
+
+    def _send_wire_event(self, event: dict[str, Any]) -> None:
+        if self._closed or self._channel.readyState != "open":
+            raise VoiceConnectionError("Cannot send frameless_bidi frame: oai-events is not open")
+        self._channel.send(serialize_wire_event(event))
+
+    def send_speakable(
+        self,
+        text: str,
+        delegation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        frames = encode_speakable_append(text, delegation_id=delegation_id)
+        for frame in frames:
+            self._send_wire_event(frame)
+        return frames
+
+    def send_commentary(
+        self,
+        text: str,
+        delegation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        frames = encode_commentary_append(text, delegation_id=delegation_id)
+        for frame in frames:
+            self._send_wire_event(frame)
+        return frames
+
+    def pause_input_audio(self) -> None:
+        self._send_wire_event(encode_input_audio_pause())
+
+    def resume_input_audio(self) -> None:
+        self._send_wire_event(encode_input_audio_resume())
+
+    async def next_event(self, *, timeout_s: float | None = None) -> VoiceWireEvent:
+        if timeout_s is None:
+            return await self._event_queue.get()
+        return await asyncio.wait_for(self._event_queue.get(), timeout=timeout_s)
+
+    async def next_output_audio(self, *, timeout_s: float | None = None) -> bytes:
+        if timeout_s is None:
+            return await self._output_audio_queue.get()
+        return await asyncio.wait_for(self._output_audio_queue.get(), timeout=timeout_s)
+
+    async def close(self) -> None:
+        """Gracefully send ``session.close``, close WebRTC, and discard all audio buffers."""
+        if self._closed:
+            return
+        self._closed = True
+
+        # Best-effort graceful frameless_bidi close before shutting down transport.
+        if self._channel.readyState == "open":
+            try:
+                self._channel.send(serialize_wire_event(encode_session_close()))
+                # Yield briefly so SCTP flushes the close message before teardown.
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+
+        self._outbound_track.stop()
+        _drain_queue(self._output_audio_queue)
+
+        tasks = list(self._inbound_audio_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._inbound_audio_tasks.clear()
+
+        await self._pc.close()
+        _drain_queue(self._output_audio_queue)
+
+
+class GptLiveEngine(VoiceEngine):
+    """Headless GPT-Live engine authenticated exclusively via ChatGPT subscription."""
+
+    name = "gpt-live"
+
+    def __init__(
+        self,
+        hermes_client: HermesClient,
+        config: BridgeConfig,
+        *,
+        rtc_configuration: RTCConfiguration | None = None,
+        connect_timeout_s: float = 15.0,
+        max_input_audio_frames: int = 250,
+        max_output_audio_frames: int = 250,
+    ) -> None:
+        self._hermes = hermes_client
+        self._config = config
+        self._rtc_configuration = rtc_configuration
+        self._connect_timeout_s = connect_timeout_s
+        self._max_input_audio_frames = max_input_audio_frames
+        self._max_output_audio_frames = max_output_audio_frames
+
+    async def check_preflight(self) -> VoiceLiveStatus:
+        """Fail closed unless Hermes confirms ChatGPT subscription gpt-live availability."""
+        status = await self._hermes.get_voice_live_status()
+        entry = status.engines.get(self.name)
+        if entry is None:
+            raise SubscriptionAuthError(
+                "Preflight failed: Hermes voice-live status does not include 'gpt-live' engine"
+            )
+        if entry.auth != REQUIRED_GPT_LIVE_AUTH:
+            raise SubscriptionAuthError(
+                f"Preflight failed: gpt-live auth must be {REQUIRED_GPT_LIVE_AUTH!r}, "
+                f"got {entry.auth!r} (refusing fallback to paid API or Nous credits)"
+            )
+        if entry.source != REQUIRED_GPT_LIVE_SOURCE:
+            raise SubscriptionAuthError(
+                f"Preflight failed: gpt-live source must be {REQUIRED_GPT_LIVE_SOURCE!r}, "
+                f"got {entry.source!r}"
+            )
+        if entry.available is not True:
+            raise SubscriptionAuthError(
+                "Preflight failed: ChatGPT subscription gpt-live engine is not available"
+            )
+        return status
+
+    async def connect(
+        self,
+        context: VoiceSessionContext | None = None,
+    ) -> GptLiveConnection:
+        """Preflight, negotiate WebRTC SDP with Hermes, and open ``oai-events`` DataChannel."""
+        await self.check_preflight()
+
+        pc = (
+            RTCPeerConnection(configuration=self._rtc_configuration)
+            if self._rtc_configuration is not None
+            else RTCPeerConnection()
+        )
+        outbound_track = QueuedPcmAudioTrack(max_buffered_frames=self._max_input_audio_frames)
+        event_queue: asyncio.Queue[VoiceWireEvent] = asyncio.Queue()
+        output_audio_queue: asyncio.Queue[bytes] = asyncio.Queue(
+            maxsize=self._max_output_audio_frames
+        )
+        inbound_audio_tasks: set[asyncio.Task[None]] = set()
+        channel_open = asyncio.Event()
+
+        pc.addTrack(outbound_track)
+        channel = pc.createDataChannel(OAI_EVENTS_CHANNEL_LABEL)
+
+        @channel.on("open")
+        def _on_channel_open() -> None:
+            channel_open.set()
+
+        @channel.on("message")
+        def _on_channel_message(message: str | bytes) -> None:
+            try:
+                decoded = decode_wire_event(message)
+            except ProtocolViolationError as exc:
+                event_queue.put_nowait(
+                    WireErrorEvent(code="protocol_violation", message=str(exc), raw={})
+                )
+                return
+            if decoded is not None:
+                event_queue.put_nowait(decoded)
+
+        @pc.on("track")
+        def _on_remote_track(track: MediaStreamTrack) -> None:
+            if track.kind != "audio":
+                return
+            task = asyncio.create_task(
+                self._pump_remote_audio(track, output_audio_queue),
+                name="gpt-live-remote-audio",
+            )
+            inbound_audio_tasks.add(task)
+            task.add_done_callback(inbound_audio_tasks.discard)
+
+        try:
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            await self._wait_ice_gathering_complete(pc, timeout_s=min(5.0, self._connect_timeout_s))
+
+            if pc.localDescription is None or not pc.localDescription.sdp:
+                raise VoiceConnectionError("Failed to generate local WebRTC SDP offer")
+
+            # Preserve SDP byte-exact (including trailing CRLF).
+            sdp_offer = pc.localDescription.sdp
+            history = build_initial_history(
+                context,
+                inject_developer_persona=self._config.inject_developer_persona,
+            )
+
+            resp = await self._hermes.create_voice_live_session(sdp_offer, history=history)
+
+            # Fail closed BEFORE calling setRemoteDescription.
+            if resp.has_auth_fallback:
+                raise SubscriptionAuthError(
+                    f"Refusing voice-live session with auth_fallback={resp.auth_fallback!r}"
+                )
+            if resp.protocol != REQUIRED_WIRE_PROTOCOL:
+                raise ProtocolViolationError(
+                    f"Refusing voice-live session with unsupported protocol {resp.protocol!r}; "
+                    f"expected {REQUIRED_WIRE_PROTOCOL!r}"
+                )
+            if not resp.ok or not resp.sdp_answer:
+                raise VoiceConnectionError("Hermes returned an incomplete voice-live SDP answer")
+
+            await pc.setRemoteDescription(
+                RTCSessionDescription(sdp=resp.sdp_answer, type="answer")
+            )
+
+            if channel.readyState != "open":
+                await asyncio.wait_for(channel_open.wait(), timeout=self._connect_timeout_s)
+
+            return GptLiveConnection(
+                session_id=resp.session_id or "",
+                protocol=resp.protocol,
+                engine_name=resp.engine or self.name,
+                pc=pc,
+                channel=channel,
+                outbound_track=outbound_track,
+                event_queue=event_queue,
+                output_audio_queue=output_audio_queue,
+                inbound_audio_tasks=inbound_audio_tasks,
+            )
+        except BaseException:
+            outbound_track.stop()
+            _drain_queue(output_audio_queue)
+            for task in list(inbound_audio_tasks):
+                task.cancel()
+            if inbound_audio_tasks:
+                await asyncio.gather(*inbound_audio_tasks, return_exceptions=True)
+            inbound_audio_tasks.clear()
+            await pc.close()
+            raise
+
+    async def _wait_ice_gathering_complete(
+        self,
+        pc: RTCPeerConnection,
+        *,
+        timeout_s: float,
+    ) -> None:
+        if pc.iceGatheringState == "complete":
+            return
+        done = asyncio.Event()
+
+        @pc.on("icegatheringstatechange")
+        def _on_state_change() -> None:
+            if pc.iceGatheringState == "complete":
+                done.set()
+
+        try:
+            await asyncio.wait_for(done.wait(), timeout=timeout_s)
+        except TimeoutError:
+            pass
+
+    async def _pump_remote_audio(
+        self,
+        track: MediaStreamTrack,
+        output_audio_queue: asyncio.Queue[bytes],
+    ) -> None:
+        resampler = PcmOutputResampler()
+        try:
+            while True:
+                frame = await track.recv()
+                pcm_bytes = resampler.resample(frame)
+                if pcm_bytes:
+                    _put_bounded_drop_oldest(output_audio_queue, pcm_bytes)
+        except (MediaStreamError, asyncio.CancelledError):
+            return

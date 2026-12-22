@@ -1,0 +1,592 @@
+"""Authenticated Hermes Gateway REST and JSON-RPC WebSocket client."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+from urllib.parse import urlencode
+
+import aiohttp
+
+from hermes_voice_bridge.config import BridgeConfig
+from hermes_voice_bridge.errors import HermesRpcError
+from hermes_voice_bridge.hermes.models import (
+    HermesEvent,
+    HermesServerRequest,
+    VoiceLiveSessionResponse,
+    VoiceLiveStatus,
+)
+
+EventCallback = Callable[[HermesEvent], Awaitable[None] | None]
+ServerRequestHandler = Callable[[HermesServerRequest], Awaitable[dict[str, Any] | None]]
+
+SERVER_REQUEST_METHODS = frozenset({"approval", "clarify"})
+
+
+class HermesClient:
+    """Client for unmodified Hermes Gateway HTTP/WS endpoints.
+
+    Uses ``Authorization: Bearer <token>`` on REST endpoints (with optional ``?profile=``)
+    and ``WS /api/ws?token=<token>`` for persistent JSON-RPC sessions, streaming events,
+    stateless ``llm.oneshot`` calls, and server->client ``approval`` / ``clarify`` requests.
+    """
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        *,
+        request_timeout_s: float = 30.0,
+        connect_timeout_s: float = 10.0,
+    ) -> None:
+        self._config = config
+        self._request_timeout_s = request_timeout_s
+        self._connect_timeout_s = connect_timeout_s
+
+        self._http: aiohttp.ClientSession | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+
+        self._next_rpc_id = 0
+        self._pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._ready_event = asyncio.Event()
+        self._ready_payload: dict[str, Any] | None = None
+        self._ws_closed_error: Exception | None = None
+
+        self._event_callbacks: list[EventCallback] = []
+        self._event_queues: list[tuple[str | None, asyncio.Queue[HermesEvent]]] = []
+        self._server_request_handlers: dict[str, ServerRequestHandler] = {}
+        self._server_request_queues: list[asyncio.Queue[HermesServerRequest]] = []
+        self._background_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def config(self) -> BridgeConfig:
+        return self._config
+
+    @property
+    def is_ws_connected(self) -> bool:
+        return self._ws is not None and not self._ws.closed and self._ready_event.is_set()
+
+    @property
+    def ready_payload(self) -> dict[str, Any] | None:
+        return self._ready_payload
+
+    async def __aenter__(self) -> HermesClient:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    def _ensure_http(self) -> aiohttp.ClientSession:
+        if self._http is None or self._http.closed:
+            timeout = aiohttp.ClientTimeout(total=self._request_timeout_s)
+            self._http = aiohttp.ClientSession(timeout=timeout)
+        return self._http
+
+    def _rest_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if self._config.hermes_session_token:
+            headers["Authorization"] = f"Bearer {self._config.hermes_session_token}"
+        return headers
+
+    def _profile_params(self) -> dict[str, str]:
+        if self._config.hermes_profile:
+            return {"profile": self._config.hermes_profile}
+        return {}
+
+    async def get_voice_live_status(self) -> VoiceLiveStatus:
+        """Query ``GET /api/audio/voice-live/status`` (read-only preflight)."""
+        session = self._ensure_http()
+        url = f"{self._config.hermes_base_url}/api/audio/voice-live/status"
+        try:
+            async with session.get(
+                url,
+                headers=self._rest_headers(),
+                params=self._profile_params(),
+            ) as resp:
+                data = await self._parse_json_response(resp, endpoint="voice-live/status")
+        except aiohttp.ClientError as exc:
+            raise HermesRpcError(f"Failed to query voice-live status: {exc}") from exc
+        return VoiceLiveStatus.from_dict(data)
+
+    async def create_voice_live_session(
+        self,
+        sdp: str,
+        history: list[dict[str, Any]] | None = None,
+    ) -> VoiceLiveSessionResponse:
+        """Negotiate a GPT-Live WebRTC session via ``POST /api/audio/voice-live/session``.
+
+        Preserves ``sdp`` byte-exact, including trailing CRLF.
+        """
+        session = self._ensure_http()
+        url = f"{self._config.hermes_base_url}/api/audio/voice-live/session"
+        payload: dict[str, Any] = {"sdp": sdp}
+        if history is not None:
+            payload["history"] = history
+        try:
+            async with session.post(
+                url,
+                headers=self._rest_headers(),
+                params=self._profile_params(),
+                json=payload,
+            ) as resp:
+                data = await self._parse_json_response(resp, endpoint="voice-live/session")
+        except aiohttp.ClientError as exc:
+            raise HermesRpcError(f"Failed to create voice-live session: {exc}") from exc
+        return VoiceLiveSessionResponse.from_dict(data)
+
+    async def _parse_json_response(
+        self,
+        resp: aiohttp.ClientResponse,
+        *,
+        endpoint: str,
+    ) -> dict[str, Any]:
+        text = await resp.text()
+        if resp.status >= 400:
+            raise HermesRpcError(
+                f"Hermes REST {endpoint} returned HTTP {resp.status}: {text}",
+                code=resp.status,
+            )
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise HermesRpcError(
+                f"Hermes REST {endpoint} returned invalid JSON: {exc}",
+                code=resp.status,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise HermesRpcError(
+                f"Hermes REST {endpoint} returned non-object JSON",
+                code=resp.status,
+            )
+        return parsed
+
+    async def connect(self) -> dict[str, Any]:
+        """Connect to ``WS /api/ws?token=<token>``, await ``gateway.ready``, and declare capabilities."""
+        if self.is_ws_connected and self._ready_payload is not None:
+            return self._ready_payload
+
+        session = self._ensure_http()
+        params: dict[str, str] = {}
+        if self._config.hermes_session_token:
+            params["token"] = self._config.hermes_session_token
+        if self._config.hermes_profile:
+            params["profile"] = self._config.hermes_profile
+        query = f"?{urlencode(params)}" if params else ""
+        ws_url = f"{self._config.hermes_ws_base_url}/api/ws{query}"
+
+        self._ready_event.clear()
+        self._ready_payload = None
+        self._ws_closed_error = None
+
+        try:
+            self._ws = await session.ws_connect(ws_url, heartbeat=30.0)
+        except aiohttp.ClientError as exc:
+            raise HermesRpcError(f"Failed to connect to Hermes WebSocket: {exc}") from exc
+
+        self._reader_task = asyncio.create_task(self._reader_loop(), name="hermes-ws-reader")
+        try:
+            await asyncio.wait_for(self._ready_event.wait(), timeout=self._connect_timeout_s)
+        except TimeoutError as exc:
+            await self._close_ws()
+            raise HermesRpcError("Timed out waiting for Hermes gateway.ready") from exc
+
+        if self._ws_closed_error is not None:
+            err = self._ws_closed_error
+            await self._close_ws()
+            raise HermesRpcError(f"Hermes WebSocket closed before ready: {err}") from err
+
+        await self.request("client.capabilities", {"server_requests": True})
+        return self._ready_payload or {}
+
+    async def close(self) -> None:
+        """Close the WebSocket and HTTP client session cleanly."""
+        await self._close_ws()
+        if self._background_tasks:
+            tasks = list(self._background_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._background_tasks.clear()
+        if self._http is not None and not self._http.closed:
+            await self._http.close()
+        self._http = None
+
+    async def _close_ws(self) -> None:
+        ws = self._ws
+        self._ws = None
+        if ws is not None and not ws.closed:
+            await ws.close()
+        task = self._reader_task
+        self._reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._fail_pending_rpcs(HermesRpcError("Hermes WebSocket connection closed"))
+
+    def _fail_pending_rpcs(self, error: Exception) -> None:
+        for future in list(self._pending_rpcs.values()):
+            if not future.done():
+                future.set_exception(error)
+        self._pending_rpcs.clear()
+
+    async def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC 2.0 request over ``/api/ws`` and await its result."""
+        if self._ws is None or self._ws.closed:
+            raise HermesRpcError(f"Cannot call {method}: Hermes WebSocket is not connected")
+
+        self._next_rpc_id += 1
+        rpc_id = str(self._next_rpc_id)
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpcs[rpc_id] = future
+
+        envelope: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": method,
+            "params": params if params is not None else {},
+        }
+        try:
+            await self._ws.send_str(json.dumps(envelope, ensure_ascii=False))
+            result = await asyncio.wait_for(
+                future,
+                timeout=timeout_s if timeout_s is not None else self._request_timeout_s,
+            )
+        except BaseException:
+            self._pending_rpcs.pop(rpc_id, None)
+            raise
+        return result
+
+    async def session_create(
+        self,
+        *,
+        profile: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        effective_profile = profile if profile is not None else self._config.hermes_profile
+        if effective_profile is not None:
+            params["profile"] = effective_profile
+        if metadata is not None:
+            params["metadata"] = metadata
+        return await self.request("session.create", params)
+
+    async def session_resume(
+        self,
+        stored_session_id: str,
+        *,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"stored_session_id": stored_session_id}
+        effective_profile = profile if profile is not None else self._config.hermes_profile
+        if effective_profile is not None:
+            params["profile"] = effective_profile
+        return await self.request("session.resume", params)
+
+    async def session_detach(self, session_id: str) -> dict[str, Any]:
+        return await self.request("session.detach", {"session_id": session_id})
+
+    async def prompt_submit(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        surface: str = "voice-live",
+        voice_context: str | None = None,
+        interrupted: bool = False,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "text": text,
+            "surface": surface,
+            "interrupted": interrupted,
+        }
+        if voice_context is not None:
+            params["voice_context"] = voice_context[: self._config.voice_context_max_chars]
+        if metadata is not None:
+            params["metadata"] = metadata
+        return await self.request("prompt.submit", params)
+
+    async def session_interrupt(
+        self,
+        session_id: str,
+        *,
+        execution_generation: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"session_id": session_id}
+        if execution_generation is not None:
+            params["execution_generation"] = execution_generation
+        return await self.request("session.interrupt", params)
+
+    async def session_steer(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        execution_generation: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"session_id": session_id, "text": text}
+        if execution_generation is not None:
+            params["execution_generation"] = execution_generation
+        return await self.request("session.steer", params)
+
+    async def session_redirect(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        execution_generation: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"session_id": session_id, "text": text}
+        if execution_generation is not None:
+            params["execution_generation"] = execution_generation
+        return await self.request("session.redirect", params)
+
+    async def approval_respond(
+        self,
+        request_id: str,
+        approved: bool,
+        *,
+        session_id: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"request_id": request_id, "approved": approved}
+        if session_id is not None:
+            params["session_id"] = session_id
+        if reason is not None:
+            params["reason"] = reason
+        return await self.request("approval.respond", params)
+
+    async def clarify_respond(
+        self,
+        request_id: str,
+        response: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"request_id": request_id, "response": response}
+        if session_id is not None:
+            params["session_id"] = session_id
+        return await self.request("clarify.respond", params)
+
+    async def llm_oneshot(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"prompt": prompt}
+        if system is not None:
+            params["system"] = system
+        if response_format is not None:
+            params["response_format"] = response_format
+        return await self.request("llm.oneshot", params)
+
+    def on_event(self, callback: EventCallback) -> Callable[[], None]:
+        """Register a listener for streaming Hermes notifications."""
+        self._event_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._event_callbacks:
+                self._event_callbacks.remove(callback)
+
+        return _unsubscribe
+
+    @asynccontextmanager
+    async def subscribe_events(
+        self,
+        *,
+        session_id: str | None = None,
+    ) -> AsyncIterator[asyncio.Queue[HermesEvent]]:
+        """Subscribe to Hermes streaming events as an async queue."""
+        queue: asyncio.Queue[HermesEvent] = asyncio.Queue()
+        entry = (session_id, queue)
+        self._event_queues.append(entry)
+        try:
+            yield queue
+        finally:
+            if entry in self._event_queues:
+                self._event_queues.remove(entry)
+
+    def on_server_request(
+        self,
+        method: str,
+        handler: ServerRequestHandler,
+    ) -> Callable[[], None]:
+        """Register an async handler for server->client requests (``approval`` / ``clarify``)."""
+        self._server_request_handlers[method] = handler
+
+        def _unregister() -> None:
+            if self._server_request_handlers.get(method) is handler:
+                del self._server_request_handlers[method]
+
+        return _unregister
+
+    @asynccontextmanager
+    async def subscribe_server_requests(
+        self,
+    ) -> AsyncIterator[asyncio.Queue[HermesServerRequest]]:
+        """Subscribe to incoming server->client requests (``approval``, ``clarify``)."""
+        queue: asyncio.Queue[HermesServerRequest] = asyncio.Queue()
+        self._server_request_queues.append(queue)
+        try:
+            yield queue
+        finally:
+            if queue in self._server_request_queues:
+                self._server_request_queues.remove(queue)
+
+    async def _reader_loop(self) -> None:
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await self._handle_ws_text(msg.data)
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                    break
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    self._ws_closed_error = ws.exception() or HermesRpcError("WebSocket error")
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._ws_closed_error = exc
+        finally:
+            if not self._ready_event.is_set():
+                if self._ws_closed_error is None:
+                    self._ws_closed_error = HermesRpcError("WebSocket closed before gateway.ready")
+                self._ready_event.set()
+            self._fail_pending_rpcs(
+                self._ws_closed_error or HermesRpcError("Hermes WebSocket disconnected")
+            )
+
+    async def _handle_ws_text(self, raw: str) -> None:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict):
+            return
+
+        has_id = "id" in data and data["id"] is not None
+        method = data.get("method")
+
+        # 1. Response to a client-initiated JSON-RPC request.
+        if has_id and not isinstance(method, str):
+            rpc_id = str(data["id"])
+            future = self._pending_rpcs.pop(rpc_id, None)
+            if future is not None and not future.done():
+                if "error" in data and data["error"] is not None:
+                    err = data["error"]
+                    if isinstance(err, dict):
+                        future.set_exception(
+                            HermesRpcError(
+                                str(err.get("message") or "Hermes RPC error"),
+                                code=err.get("code"),
+                                data=err.get("data"),
+                            )
+                        )
+                    else:
+                        future.set_exception(HermesRpcError(str(err)))
+                else:
+                    result = data.get("result")
+                    future.set_result(result if isinstance(result, dict) else {"value": result})
+            return
+
+        if not isinstance(method, str):
+            return
+
+        params = data.get("params")
+        params_dict = params if isinstance(params, dict) else {}
+
+        # 2. gateway.ready handshake notification.
+        if method == "gateway.ready":
+            self._ready_payload = params_dict
+            self._ready_event.set()
+            return
+
+        # 3. Server->client interactive request (approval / clarify).
+        if method in SERVER_REQUEST_METHODS or has_id:
+            session_id = (
+                params_dict.get("session_id")
+                if isinstance(params_dict.get("session_id"), str)
+                else None
+            )
+            request_id = (
+                params_dict.get("request_id")
+                if isinstance(params_dict.get("request_id"), str)
+                else (str(data["id"]) if has_id else None)
+            )
+            req = HermesServerRequest(
+                method=method,
+                params=params_dict,
+                rpc_id=data.get("id") if has_id else None,
+                request_id=request_id,
+                session_id=session_id,
+            )
+            self._dispatch_server_request(req)
+            return
+
+        # 4. Streaming notification event.
+        session_id = (
+            params_dict.get("session_id")
+            if isinstance(params_dict.get("session_id"), str)
+            else None
+        )
+        event = HermesEvent(method=method, params=params_dict, session_id=session_id)
+        await self._dispatch_event(event)
+
+    async def _dispatch_event(self, event: HermesEvent) -> None:
+        for filter_session_id, queue in list(self._event_queues):
+            if filter_session_id is None or filter_session_id == event.session_id:
+                queue.put_nowait(event)
+
+        for callback in list(self._event_callbacks):
+            result = callback(event)
+            if asyncio.iscoroutine(result):
+                await result
+
+    def _dispatch_server_request(self, request: HermesServerRequest) -> None:
+        for queue in list(self._server_request_queues):
+            queue.put_nowait(request)
+
+        handler = self._server_request_handlers.get(request.method)
+        if handler is None:
+            return
+
+        task = asyncio.create_task(
+            self._run_server_request_handler(request, handler),
+            name=f"hermes-server-request-{request.method}",
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _run_server_request_handler(
+        self,
+        request: HermesServerRequest,
+        handler: ServerRequestHandler,
+    ) -> None:
+        result = await handler(request)
+        if result is not None and request.rpc_id is not None and self._ws and not self._ws.closed:
+            reply = {
+                "jsonrpc": "2.0",
+                "id": request.rpc_id,
+                "result": result,
+            }
+            await self._ws.send_str(json.dumps(reply, ensure_ascii=False))
