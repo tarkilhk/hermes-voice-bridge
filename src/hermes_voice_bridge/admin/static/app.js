@@ -1,4 +1,4 @@
-/* Hermes Voice Bridge — Protected Local Room Console Client */
+/* Hermes Voice Bridge — Protected Local Room Console Client (Channel Rack × Split Workbench) */
 
 (() => {
   "use strict";
@@ -6,23 +6,7 @@
   const THEME_STORAGE_KEY = "hvb_admin_theme";
   const DEFAULT_STALE_AFTER_S = 15;
 
-  function speakerGlyphSvg(uid) {
-    const safeUid = String(uid).replace(/[^a-zA-Z0-9_-]/g, "_");
-    const patId = `mesh-${safeUid}`;
-    return (
-      `<svg class="speaker-glyph" viewBox="0 0 60 74" aria-hidden="true">` +
-      `<defs><pattern id="${patId}" width="7" height="7" patternUnits="userSpaceOnUse">` +
-      `<circle cx="3.5" cy="3.5" r="1.7" fill="#71879A"/>` +
-      `</pattern></defs>` +
-      `<g transform="translate(2 2)" stroke="currentColor" stroke-width="3" fill="none">` +
-      `<rect x="0" y="0" width="56" height="70" rx="17"/>` +
-      `<path d="M20 12H36" stroke-linecap="round"/>` +
-      `<rect x="6" y="20" width="44" height="43" rx="10" fill="url(#${patId})" stroke="none"/>` +
-      `</g></svg>`
-    );
-  }
-
-  // Exact static state icons matching docs/ui/identity.svg lines 113-122
+  // Exact static state icons matching DESIGN.md + docs/ui/identity.svg
   const STATE_META = {
     idle: {
       label: "Idle",
@@ -69,7 +53,7 @@
     },
   };
 
-  // Exact cloud transmission icons matching docs/ui/identity.svg lines 35, 89-91, 103-105
+  // Exact static cloud transmission icons matching DESIGN.md + docs/ui/identity.svg
   const CLOUD_MIC_ICONS = {
     not_sending:
       '<svg class="cloud-icon" viewBox="-22 -22 44 44" aria-hidden="true">' +
@@ -100,6 +84,17 @@
       return "Room speaker";
     }
     return rawName;
+  }
+
+  function formatDurationCompact(seconds) {
+    const num = Number(seconds);
+    if (!Number.isFinite(num) || num <= 0) return "—";
+    if (num >= 3600 && num % 3600 === 0) return `${num / 3600} hr`;
+    if (num >= 60) {
+      const mins = num / 60;
+      return Number.isInteger(mins) ? `${mins} min` : `${mins.toFixed(1)} min`;
+    }
+    return `${num} s`;
   }
 
   function effectiveCloudStatus(dev, nowMs) {
@@ -168,8 +163,9 @@
     feedState: "connecting",
     devices: [],
     discoveredDevices: [],
+    splitPanel: null, // null | "device" | "unpaired" | "timeouts" | "diagnostics"
     selectedDeviceId: null,
-    drawerTriggerDeviceId: null,
+    lastTriggerEl: null,
     drawerDirty: { room: false, volume: false, sensitivity: false },
     discoveredDrafts: new Map(),
     timeoutsDirty: { silence: false, inactivity: false },
@@ -184,36 +180,53 @@
 
   const els = {
     authShell: document.getElementById("auth-shell"),
-    consoleShell: document.getElementById("console-shell"),
     authLoading: document.getElementById("auth-loading"),
     loginView: document.getElementById("login-view"),
     loginForm: document.getElementById("login-form"),
-    loginSubmit: document.getElementById("login-submit"),
     tokenInput: document.getElementById("admin-token-input"),
     toggleTokenVis: document.getElementById("toggle-token-vis"),
+    loginSubmit: document.getElementById("login-submit"),
     loginError: document.getElementById("login-error"),
     authThemeToggle: document.getElementById("auth-theme-toggle"),
+
+    consoleShell: document.getElementById("console-shell"),
+    consoleChassis: document.querySelector(".console-chassis"),
+    themeToggle: document.getElementById("theme-toggle"),
     signoutBtn: document.getElementById("signout-btn"),
     liveStatus: document.getElementById("live-status"),
     liveStatusText: document.getElementById("live-status-text"),
-    themeToggle: document.getElementById("theme-toggle"),
+
     stripCloudSummary: document.getElementById("strip-cloud-summary"),
+    checkConnectionsBtn: document.getElementById("check-connections-btn"),
+    panelCheckConnectionsBtn: document.getElementById("panel-check-connections-btn"),
+    refreshAllBtn: document.getElementById("refresh-all-btn"),
     globalFeedback: document.getElementById("global-feedback"),
+
+    workbenchMain: document.getElementById("main-content"),
     roomsHeading: document.getElementById("rooms-heading"),
     roomsCount: document.getElementById("rooms-count"),
-    refreshAllBtn: document.getElementById("refresh-all-btn"),
+    rackColHead: document.getElementById("rack-col-head"),
     roomsGrid: document.getElementById("rooms-grid"),
     roomsEmpty: document.getElementById("rooms-empty"),
     emptySimTrigger: document.getElementById("empty-sim-trigger"),
-    simDetails: document.getElementById("sim-details"),
-    drawerBackdrop: document.getElementById("drawer-backdrop"),
-    drawer: document.getElementById("device-drawer"),
-    drawerHeading: document.getElementById("drawer-heading"),
-    drawerSubtitle: document.getElementById("drawer-subtitle"),
-    drawerActivityVal: document.getElementById("drawer-activity-val"),
+
+    inspector: document.getElementById("workbench-inspector"),
+    inspectorEyebrow: document.getElementById("inspector-eyebrow"),
+    inspectorHeading: document.getElementById("inspector-heading"),
+    inspectorSubtitle: document.getElementById("inspector-subtitle"),
+    closeInspectorBtn: document.getElementById("close-inspector-btn"),
+
+    panelDevice: document.getElementById("panel-device"),
+    panelUnpaired: document.getElementById("panel-unpaired"),
+    panelTimeouts: document.getElementById("panel-timeouts"),
+    panelDiagnostics: document.getElementById("panel-diagnostics"),
+
+    drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
+    drawerCloudSub: document.getElementById("drawer-cloud-sub"),
+    drawerActivityVal: document.getElementById("drawer-activity-val"),
     drawerOfflineNote: document.getElementById("drawer-offline-note"),
-    closeDrawerBtn: document.getElementById("close-drawer-btn"),
+    drawerFeedback: document.getElementById("drawer-feedback"),
     assignRoomForm: document.getElementById("assign-room-form"),
     drawerRoomInput: document.getElementById("drawer-room-input"),
     volumeForm: document.getElementById("volume-form"),
@@ -223,47 +236,75 @@
     sensitivityForm: document.getElementById("sensitivity-form"),
     drawerSensitivityInput: document.getElementById("drawer-sensitivity-input"),
     drawerSensitivityValue: document.getElementById("drawer-sensitivity-value"),
-    drawerFeedback: document.getElementById("drawer-feedback"),
+
     discoveredFeedback: document.getElementById("discovered-feedback"),
     discoveredList: document.getElementById("discovered-list"),
     discoveredEmpty: document.getElementById("discovered-empty"),
+    simDetails: document.getElementById("sim-details"),
     discoverSimForm: document.getElementById("discover-sim-form"),
     simDeviceId: document.getElementById("sim-device-id"),
     simDeviceName: document.getElementById("sim-device-name"),
-    checkConnectionsBtn: document.getElementById("check-connections-btn"),
-    diagnosticsFeedback: document.getElementById("diagnostics-feedback"),
+
     timeoutsForm: document.getElementById("timeouts-form"),
     silenceTimeoutInput: document.getElementById("silence-timeout-input"),
     inactivityTimeoutInput: document.getElementById("inactivity-timeout-input"),
     inactivityMinutesReadout: document.getElementById("inactivity-minutes-readout"),
     timeoutsFeedback: document.getElementById("timeouts-feedback"),
+
+    diagnosticsFeedback: document.getElementById("diagnostics-feedback"),
+
+    dockUnpaired: document.getElementById("dock-unpaired"),
+    dockUnpairedVal: document.getElementById("dock-unpaired-val"),
+    dockUnpairedSub: document.getElementById("dock-unpaired-sub"),
+    dockTimeouts: document.getElementById("dock-timeouts"),
+    dockTimeoutsVal: document.getElementById("dock-timeouts-val"),
+    dockDiagnostics: document.getElementById("dock-diagnostics"),
+    dockDiagVal: document.getElementById("dock-diag-val"),
+    dockDiagSub: document.getElementById("dock-diag-sub"),
   };
 
   function getPreferredTheme() {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === "light" || saved === "dark") {
-      return saved;
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      /* ignore storage errors */
     }
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.dataset.theme = theme;
     const label = theme === "dark" ? "Light theme" : "Dark theme";
     els.themeToggle.textContent = label;
     els.authThemeToggle.textContent = label;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      /* ignore */
+    }
   }
 
   function toggleTheme() {
-    const current = document.documentElement.getAttribute("data-theme") || getPreferredTheme();
-    const next = current === "dark" ? "light" : "dark";
-    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     applyTheme(next);
   }
 
-  function updateRangeFill(input) {
+  function showAlert(el, message, tone = "ok") {
+    el.textContent = message;
+    el.classList.remove("hidden", "alert-ok", "alert-fault");
+    el.classList.add(tone === "fault" ? "alert-fault" : "alert-ok");
+  }
+
+  function hideAlert(el) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    el.classList.remove("alert-ok", "alert-fault");
+  }
+
+  function setRangeFill(input) {
     const min = Number(input.min || 0);
     const max = Number(input.max || 100);
     const val = Number(input.value || 0);
@@ -271,33 +312,54 @@
     input.style.setProperty("--range-pct", `${Math.max(0, Math.min(100, pct))}%`);
   }
 
-  function showAlert(el, message, tone) {
-    el.textContent = message;
-    el.classList.remove("hidden", "alert-ok", "alert-fault");
-    if (tone === "ok") el.classList.add("alert-ok");
-    else if (tone === "fault") el.classList.add("alert-fault");
-  }
-
-  function hideAlert(el) {
-    el.classList.add("hidden");
-    el.textContent = "";
-  }
-
-  function setFeedState(nextState) {
-    state.feedState = nextState;
+  function setFeedState(mode) {
+    state.feedState = mode;
     els.liveStatus.classList.remove("live-connected", "live-connecting", "live-reconnecting");
-    if (nextState === "connected") {
+    if (mode === "connected") {
       els.liveStatus.classList.add("live-connected");
       els.liveStatusText.textContent = "Live";
-    } else if (nextState === "reconnecting") {
+    } else if (mode === "reconnecting") {
       els.liveStatus.classList.add("live-reconnecting");
       els.liveStatusText.textContent = "Reconnecting";
     } else {
       els.liveStatus.classList.add("live-connecting");
       els.liveStatusText.textContent = "Connecting";
     }
-    if (state.authenticated) {
-      renderRooms();
+    if (state.authenticated) renderRooms();
+  }
+
+  function clearPrivateDom() {
+    els.roomsGrid.replaceChildren();
+    els.discoveredList.replaceChildren();
+    els.roomsCount.textContent = "0 PAIRED";
+    els.roomsEmpty.classList.add("hidden");
+    els.consoleChassis.classList.remove("is-empty");
+    els.discoveredEmpty.classList.remove("hidden");
+    els.stripCloudSummary.textContent = "NONE CONNECTED";
+    els.stripCloudSummary.className = "legend house-cloud-val";
+    els.dockUnpairedVal.textContent = "None on local network";
+    els.dockUnpairedSub.textContent = "Discover or register a simulated speaker";
+    els.dockDiagVal.textContent = "Not checked";
+    els.dockDiagVal.className = "";
+    els.dockDiagSub.textContent = "Hermes Gateway · GPT-Live Voice";
+    hideAlert(els.globalFeedback);
+    hideAlert(els.diagnosticsFeedback);
+    hideAlert(els.discoveredFeedback);
+    hideAlert(els.timeoutsFeedback);
+    hideAlert(els.drawerFeedback);
+    for (const key of ["hermes", "gpt_live"]) {
+      const badge = document.querySelector(`[data-diag-badge="${key}"]`);
+      const strip = document.querySelector(`[data-strip-status="${key}"]`);
+      const summary = document.querySelector(`[data-diag-summary="${key}"]`);
+      if (badge) {
+        badge.textContent = "Not checked";
+        badge.classList.remove("badge-ok", "badge-fault");
+      }
+      if (strip) {
+        strip.textContent = "Not checked";
+        strip.className = "eq-metric-val mono";
+      }
+      if (summary) summary.textContent = "Run a connection check to verify service status.";
     }
   }
 
@@ -311,72 +373,36 @@
         },
         ...options,
       });
-      let body = null;
-      try {
-        body = await resp.json();
-      } catch {
-        body = null;
-      }
+      const contentType = resp.headers.get("content-type") || "";
+      const body = contentType.includes("application/json") ? await resp.json() : null;
       if (resp.status === 401 && path !== "/api/admin/auth/login") {
-        setAuthenticated(false, false);
+        setAuthenticated(false, true);
       }
       return { ok: resp.ok, status: resp.status, body, networkError: false };
     } catch {
       return {
         ok: false,
         status: 0,
-        body: { message: "Could not reach the local bridge. Check your connection and retry." },
+        body: { message: "Could not reach the local bridge. Check the network and retry." },
         networkError: true,
       };
     }
   }
 
-  function clearPrivateDom() {
-    els.roomsGrid.innerHTML = "";
-    els.discoveredList.innerHTML = "";
-    els.roomsEmpty.classList.add("hidden");
-    els.discoveredEmpty.classList.remove("hidden");
-    els.drawer.classList.add("hidden");
-    els.drawerBackdrop.classList.add("hidden");
-    hideAlert(els.globalFeedback);
-    hideAlert(els.drawerFeedback);
-    hideAlert(els.discoveredFeedback);
-    hideAlert(els.diagnosticsFeedback);
-    hideAlert(els.timeoutsFeedback);
-    els.stripCloudSummary.textContent = "None sending";
-    els.stripCloudSummary.className = "telemetry-val";
-    for (const key of ["hermes", "gpt_live"]) {
-      const badge = document.querySelector(`[data-diag-badge="${key}"]`);
-      const strip = document.querySelector(`[data-strip-status="${key}"]`);
-      const summary = document.querySelector(`[data-diag-summary="${key}"]`);
-      const latency = document.querySelector(`[data-diag-latency="${key}"]`);
-      if (badge) {
-        badge.textContent = "Not checked";
-        badge.classList.remove("badge-ok", "badge-fault");
-      }
-      if (strip) {
-        strip.textContent = "Not checked";
-        strip.className = "telemetry-val";
-      }
-      if (summary) summary.textContent = "Run a connection check to verify reachability.";
-      if (latency) latency.textContent = "";
-    }
-  }
-
-  function setAuthenticated(isAuthed, moveFocus = false) {
-    state.authenticated = isAuthed;
+  function setAuthenticated(isAuth, moveFocus = false) {
+    state.authenticated = isAuth;
     els.authLoading.classList.add("hidden");
-    els.authShell.classList.toggle("hidden", isAuthed);
-    els.consoleShell.classList.toggle("hidden", !isAuthed);
-    els.loginView.classList.toggle("hidden", isAuthed);
-    if (!isAuthed) {
+    els.authShell.classList.toggle("hidden", isAuth);
+    els.loginView.classList.toggle("hidden", isAuth);
+    els.consoleShell.classList.toggle("hidden", !isAuth);
+    els.loginSubmit.disabled = false;
+
+    if (!isAuth) {
       closeAdminSocket();
       stopFreshnessTimer();
+      closeInspector(false);
       state.devices = [];
       state.discoveredDevices = [];
-      state.selectedDeviceId = null;
-      state.drawerTriggerDeviceId = null;
-      state.drawerDirty = { room: false, volume: false, sensitivity: false };
       state.discoveredDrafts.clear();
       state.timeoutsDirty = { silence: false, inactivity: false };
       clearPrivateDom();
@@ -392,16 +418,15 @@
     return list.map((d) => ({ ...d, _receivedAtMs: nowMs }));
   }
 
-  function createRoomCard(dev) {
-    const article = document.createElement("article");
-    article.className = "room-card";
-    article.dataset.deviceId = dev.device_id;
+  function createChannelRow(dev) {
+    const row = document.createElement("div");
+    row.className = "channel-row";
+    row.dataset.deviceId = dev.device_id;
 
-    article.innerHTML =
-      `<div class="room-card-header">` +
-      `<div class="room-card-id">` +
-      speakerGlyphSvg(dev.device_id) +
-      `<div class="room-names">` +
+    row.innerHTML =
+      `<div class="channel-id">` +
+      `<span class="channel-num mono" data-slot="ch-num">01</span>` +
+      `<div class="channel-names">` +
       `<h2 class="room-heading" data-slot="room"></h2>` +
       `<p class="room-device-name" data-slot="device"></p>` +
       `</div>` +
@@ -410,66 +435,66 @@
       `<span data-slot="activity-icon"></span>` +
       `<span data-slot="activity-label"></span>` +
       `</div>` +
-      `</div>` +
-      `<hr class="hairline" />` +
-      `<div class="cloud-zone" data-slot="cloud-zone">` +
-      `<div class="cloud-glyph-wrap" data-slot="cloud-icon"></div>` +
-      `<div class="cloud-copy">` +
-      `<p class="cloud-title" data-slot="cloud-title"></p>` +
-      `<p class="cloud-sub" data-slot="cloud-sub"></p>` +
+      `<div class="aperture" data-slot="cloud-zone">` +
+      `<span data-slot="cloud-icon"></span>` +
+      `<div class="aperture-copy">` +
+      `<p class="aperture-title" data-slot="cloud-title"></p>` +
+      `<p class="aperture-sub" data-slot="cloud-sub"></p>` +
       `</div>` +
       `</div>` +
-      `<div class="room-card-footer">` +
-      `<button type="button" class="btn btn-card-action" data-action="view-device" aria-controls="device-drawer">View device</button>` +
+      `<div class="channel-action-col">` +
+      `<button type="button" class="btn btn-secondary" data-action="view-device" aria-controls="workbench-inspector">View device</button>` +
       `</div>`;
 
-    return article;
+    return row;
   }
 
-  function patchRoomCard(article, dev, nowMs) {
+  function patchChannelRow(row, dev, index, nowMs) {
     const meta = STATE_META[dev.state] || STATE_META.idle;
     const cloud = effectiveCloudStatus(dev, nowMs);
     const roomHeading = dev.room_id || "Unassigned room";
     const deviceLabel = friendlyDeviceLabel(dev);
-    const isSelected = state.selectedDeviceId === dev.device_id;
+    const isSelected = state.splitPanel === "device" && state.selectedDeviceId === dev.device_id;
 
-    article.classList.toggle("room-card-selected", isSelected);
-    article.classList.toggle("room-card-offline", dev.state === "offline");
-    article.classList.toggle("room-card-sending", cloud.key === "sending");
+    row.classList.toggle("channel-selected", isSelected);
 
-    const roomEl = article.querySelector('[data-slot="room"]');
+    const numStr = String(index + 1).padStart(2, "0");
+    const numEl = row.querySelector('[data-slot="ch-num"]');
+    if (numEl.textContent !== numStr) numEl.textContent = numStr;
+
+    const roomEl = row.querySelector('[data-slot="room"]');
     if (roomEl.textContent !== roomHeading) roomEl.textContent = roomHeading;
 
-    const devEl = article.querySelector('[data-slot="device"]');
+    const devEl = row.querySelector('[data-slot="device"]');
     if (devEl.textContent !== deviceLabel) devEl.textContent = deviceLabel;
 
-    const activityEl = article.querySelector('[data-slot="activity"]');
+    const activityEl = row.querySelector('[data-slot="activity"]');
     const activityClass = `activity-badge activity-${meta.tone}`;
     if (activityEl.className !== activityClass) activityEl.className = activityClass;
 
-    const actIconEl = article.querySelector('[data-slot="activity-icon"]');
+    const actIconEl = row.querySelector('[data-slot="activity-icon"]');
     if (actIconEl.dataset.stateKey !== dev.state) {
       actIconEl.dataset.stateKey = dev.state;
       actIconEl.innerHTML = meta.icon;
     }
 
-    const actLabelEl = article.querySelector('[data-slot="activity-label"]');
+    const actLabelEl = row.querySelector('[data-slot="activity-label"]');
     if (actLabelEl.textContent !== meta.label) actLabelEl.textContent = meta.label;
 
-    const cloudZoneEl = article.querySelector('[data-slot="cloud-zone"]');
-    cloudZoneEl.classList.toggle("cloud-zone-sending", cloud.key === "sending");
+    const cloudZoneEl = row.querySelector('[data-slot="cloud-zone"]');
+    cloudZoneEl.classList.toggle("aperture-sending", cloud.key === "sending");
     cloudZoneEl.dataset.cloudMicState = cloud.key;
 
-    const cloudIconEl = article.querySelector('[data-slot="cloud-icon"]');
+    const cloudIconEl = row.querySelector('[data-slot="cloud-icon"]');
     if (cloudIconEl.dataset.cloudKey !== cloud.key) {
       cloudIconEl.dataset.cloudKey = cloud.key;
       cloudIconEl.innerHTML = CLOUD_MIC_ICONS[cloud.key] || CLOUD_MIC_ICONS.unknown;
     }
 
-    const cloudTitleEl = article.querySelector('[data-slot="cloud-title"]');
+    const cloudTitleEl = row.querySelector('[data-slot="cloud-title"]');
     if (cloudTitleEl.textContent !== cloud.label) cloudTitleEl.textContent = cloud.label;
 
-    const cloudSubEl = article.querySelector('[data-slot="cloud-sub"]');
+    const cloudSubEl = row.querySelector('[data-slot="cloud-sub"]');
     if (cloud.subtext) {
       cloudSubEl.classList.remove("hidden");
       if (cloudSubEl.textContent !== cloud.subtext) cloudSubEl.textContent = cloud.subtext;
@@ -478,7 +503,7 @@
       cloudSubEl.textContent = "";
     }
 
-    const btn = article.querySelector('[data-action="view-device"]');
+    const btn = row.querySelector('[data-action="view-device"]');
     btn.dataset.deviceId = dev.device_id;
     btn.setAttribute("aria-expanded", isSelected ? "true" : "false");
     btn.setAttribute("aria-label", `View device: ${roomHeading} (${deviceLabel})`);
@@ -487,26 +512,29 @@
   }
 
   function updateCloudStripSummary(sendingCount, unknownCount, total) {
-    els.stripCloudSummary.className = "telemetry-val";
+    els.stripCloudSummary.className = "legend house-cloud-val";
     if (sendingCount > 0) {
       els.stripCloudSummary.textContent =
-        sendingCount === 1 ? "1 speaker sending" : `${sendingCount} speakers sending`;
+        sendingCount === 1 ? "1 SENDING TO CLOUD" : `${sendingCount} SENDING TO CLOUD`;
       els.stripCloudSummary.classList.add("tone-sending");
     } else if (unknownCount > 0) {
-      els.stripCloudSummary.textContent = `${unknownCount} unknown`;
+      els.stripCloudSummary.textContent = `${unknownCount} CLOUD MIC UNKNOWN`;
     } else if (total === 0) {
-      els.stripCloudSummary.textContent = "None connected";
+      els.stripCloudSummary.textContent = "STANDBY";
     } else {
-      els.stripCloudSummary.textContent = "None sending";
+      els.stripCloudSummary.textContent = "NONE SENDING TO CLOUD";
     }
   }
 
   function renderRooms() {
     const devices = state.devices;
     const nowMs = Date.now();
-    els.roomsEmpty.classList.toggle("hidden", devices.length > 0);
+    const isEmpty = devices.length === 0;
+    els.roomsEmpty.classList.toggle("hidden", !isEmpty);
+    els.rackColHead.classList.toggle("hidden", isEmpty);
+    els.consoleChassis.classList.toggle("is-empty", isEmpty);
     els.roomsCount.textContent =
-      devices.length === 1 ? "1 speaker" : `${devices.length} speakers`;
+      devices.length === 1 ? "1 PAIRED" : `${devices.length} PAIRED`;
 
     const existingMap = new Map();
     for (const node of els.roomsGrid.children) {
@@ -525,91 +553,156 @@
 
     let sendingCount = 0;
     let unknownCount = 0;
-
     devices.forEach((dev, index) => {
-      let card = existingMap.get(dev.device_id);
-      if (!card) {
-        card = createRoomCard(dev);
-        existingMap.set(dev.device_id, card);
+      let row = existingMap.get(dev.device_id);
+      if (!row) {
+        row = createChannelRow(dev);
+        existingMap.set(dev.device_id, row);
       }
-      const cloud = patchRoomCard(card, dev, nowMs);
+      const cloud = patchChannelRow(row, dev, index, nowMs);
       if (cloud.key === "sending") sendingCount += 1;
       else if (cloud.key === "unknown") unknownCount += 1;
+
       const currentAtIndex = els.roomsGrid.children[index];
-      if (currentAtIndex !== card) {
-        els.roomsGrid.insertBefore(card, currentAtIndex || null);
+      if (currentAtIndex !== row) {
+        els.roomsGrid.insertBefore(row, currentAtIndex || null);
       }
     });
 
     updateCloudStripSummary(sendingCount, unknownCount, devices.length);
 
-    if (state.selectedDeviceId) {
-      const selected = state.devices.find((d) => d.device_id === state.selectedDeviceId);
-      if (selected) {
-        populateDrawer(selected, false);
+    if (state.splitPanel === "device" && state.selectedDeviceId) {
+      const idx = devices.findIndex((d) => d.device_id === state.selectedDeviceId);
+      if (idx >= 0) {
+        syncDeviceInspector(devices[idx], idx, false, nowMs);
       } else {
-        closeDrawer(false);
+        closeInspector(false);
       }
     }
   }
 
-  function populateDrawer(device, forceReset) {
-    state.selectedDeviceId = device.device_id;
-    const roomLabel = device.room_id || "Unassigned room";
-    const meta = STATE_META[device.state] || STATE_META.idle;
-    const cloud = effectiveCloudStatus(device, Date.now());
+  function syncDockHighlights() {
+    for (const btn of [els.dockUnpaired, els.dockTimeouts, els.dockDiagnostics]) {
+      const active = state.splitPanel === btn.dataset.dockPanel;
+      btn.classList.toggle("dock-active", active);
+      btn.setAttribute("aria-expanded", active ? "true" : "false");
+    }
+  }
 
-    els.drawerHeading.textContent = `${roomLabel} — ${friendlyDeviceLabel(device)}`;
-    els.drawerSubtitle.textContent = `Device ID: ${device.device_id}`;
+  function showInspectorPanel(panelName, { moveFocus = true } = {}) {
+    state.splitPanel = panelName;
+    els.workbenchMain.classList.add("split-open");
+    els.inspector.classList.remove("hidden");
+
+    els.panelDevice.classList.toggle("hidden", panelName !== "device");
+    els.panelUnpaired.classList.toggle("hidden", panelName !== "unpaired");
+    els.panelTimeouts.classList.toggle("hidden", panelName !== "timeouts");
+    els.panelDiagnostics.classList.toggle("hidden", panelName !== "diagnostics");
+
+    if (panelName === "unpaired") {
+      els.inspectorEyebrow.textContent = "LOCAL DISCOVERY";
+      els.inspectorHeading.textContent = "Unpaired speakers";
+      els.inspectorSubtitle.textContent = "";
+      els.inspectorSubtitle.classList.add("hidden");
+    } else if (panelName === "timeouts") {
+      els.inspectorEyebrow.textContent = "BRIDGE SETTINGS";
+      els.inspectorHeading.textContent = "Independent timeouts";
+      els.inspectorSubtitle.textContent = "";
+      els.inspectorSubtitle.classList.add("hidden");
+    } else if (panelName === "diagnostics") {
+      els.inspectorEyebrow.textContent = "CONNECTION CHECK";
+      els.inspectorHeading.textContent = "Bridge connections";
+      els.inspectorSubtitle.textContent = "";
+      els.inspectorSubtitle.classList.add("hidden");
+    }
+
+    syncDockHighlights();
+    renderRooms();
+    if (moveFocus) els.inspectorHeading.focus();
+  }
+
+  function openDeviceInspector(deviceId, triggerEl = null) {
+    const idx = state.devices.findIndex((d) => d.device_id === deviceId);
+    if (idx < 0) return;
+    if (state.splitPanel === "device" && state.selectedDeviceId === deviceId) {
+      closeInspector(true);
+      return;
+    }
+    state.selectedDeviceId = deviceId;
+    state.lastTriggerEl = triggerEl;
+    state.drawerDirty = { room: false, volume: false, sensitivity: false };
+    hideAlert(els.drawerFeedback);
+    syncDeviceInspector(state.devices[idx], idx, true, Date.now());
+    showInspectorPanel("device", { moveFocus: true });
+  }
+
+  function syncDeviceInspector(dev, index, force, nowMs) {
+    const roomLabel = dev.room_id || "Unassigned room";
+    const deviceLabel = friendlyDeviceLabel(dev);
+    const meta = STATE_META[dev.state] || STATE_META.idle;
+    const cloud = effectiveCloudStatus(dev, nowMs);
+    const chNum = String(index + 1).padStart(2, "0");
+
+    els.inspectorEyebrow.textContent = `CHANNEL ${chNum} · DEVICE INSPECTOR`;
+    els.inspectorHeading.textContent = `${roomLabel} — ${deviceLabel}`;
+    els.inspectorSubtitle.textContent = `Device ID: ${dev.device_id}`;
+    els.inspectorSubtitle.classList.remove("hidden");
 
     els.drawerActivityVal.textContent = meta.label;
-    els.drawerActivityVal.className = "inspector-strong";
+    els.drawerActivityVal.className = "kv-val";
     if (meta.tone === "voice") els.drawerActivityVal.classList.add("tone-voice");
-    else if (meta.tone === "fault") els.drawerActivityVal.classList.add("tone-fault");
+    if (meta.tone === "fault") els.drawerActivityVal.classList.add("tone-fault");
 
+    els.drawerCloudAperture.classList.toggle("aperture-sending", cloud.key === "sending");
     els.drawerCloudVal.textContent = cloud.label;
-    els.drawerCloudVal.className = "inspector-strong";
-    if (cloud.key === "sending") els.drawerCloudVal.classList.add("tone-sending");
+    els.drawerCloudSub.textContent = cloud.subtext || "";
+    els.drawerCloudSub.classList.toggle("hidden", !cloud.subtext);
 
-    const isOffline = !device.connected;
+    const isOffline = dev.connected === false || dev.state === "offline";
     els.drawerOfflineNote.classList.toggle("hidden", !isOffline);
     els.playTestAudioBtn.disabled = isOffline;
 
-    if (forceReset) {
-      state.drawerDirty = { room: false, volume: false, sensitivity: false };
-      hideAlert(els.drawerFeedback);
+    if (force || !state.drawerDirty.room) {
+      els.drawerRoomInput.value = dev.room_id || "";
     }
-
-    if (forceReset || !state.drawerDirty.room) {
-      els.drawerRoomInput.value = device.room_id || "";
+    if (force || !state.drawerDirty.volume) {
+      els.drawerVolumeInput.value = String(dev.volume ?? 70);
+      els.drawerVolumeValue.textContent = `${els.drawerVolumeInput.value}%`;
+      setRangeFill(els.drawerVolumeInput);
     }
-    if (forceReset || !state.drawerDirty.volume) {
-      els.drawerVolumeInput.value = String(device.volume);
-      els.drawerVolumeValue.textContent = `${device.volume}%`;
-      updateRangeFill(els.drawerVolumeInput);
+    if (force || !state.drawerDirty.sensitivity) {
+      const sVal = typeof dev.wake_sensitivity === "number" ? dev.wake_sensitivity : 0.5;
+      els.drawerSensitivityInput.value = String(sVal);
+      els.drawerSensitivityValue.textContent = Number(sVal).toFixed(2);
+      setRangeFill(els.drawerSensitivityInput);
     }
-    if (forceReset || !state.drawerDirty.sensitivity) {
-      els.drawerSensitivityInput.value = String(device.wake_sensitivity);
-      els.drawerSensitivityValue.textContent = Number(device.wake_sensitivity).toFixed(2);
-      updateRangeFill(els.drawerSensitivityInput);
-    }
-
-    els.drawerBackdrop.classList.remove("hidden");
-    els.drawer.classList.remove("hidden");
   }
 
-  function closeDrawer(restoreFocus) {
-    const returnId = state.drawerTriggerDeviceId || state.selectedDeviceId;
+  function closeInspector(restoreFocus = true) {
+    const returnEl = state.lastTriggerEl;
+    const returnDeviceId = state.selectedDeviceId;
+    state.splitPanel = null;
     state.selectedDeviceId = null;
+    state.lastTriggerEl = null;
     state.drawerDirty = { room: false, volume: false, sensitivity: false };
-    els.drawer.classList.add("hidden");
-    els.drawerBackdrop.classList.add("hidden");
+    els.workbenchMain.classList.remove("split-open");
+    els.inspector.classList.add("hidden");
+    syncDockHighlights();
     renderRooms();
-    if (restoreFocus && returnId) {
-      const trigger = els.roomsGrid.querySelector(
-        `[data-action="view-device"][data-device-id="${CSS.escape(returnId)}"]`
-      );
-      if (trigger) trigger.focus();
+
+    if (restoreFocus) {
+      if (returnDeviceId) {
+        const trigger = els.roomsGrid.querySelector(
+          `[data-action="view-device"][data-device-id="${CSS.escape(returnDeviceId)}"]`
+        );
+        if (trigger) {
+          trigger.focus();
+          return;
+        }
+      }
+      if (returnEl && typeof returnEl.focus === "function") {
+        returnEl.focus();
+      }
     }
   }
 
@@ -626,7 +719,7 @@
       `</div>` +
       `<div class="field-group">` +
       `<label class="field-label" for="${safeInputId}">Assign room</label>` +
-      `<div class="pair-inline-row">` +
+      `<div class="inline-form-row">` +
       `<input id="${safeInputId}" name="room_id" type="text" class="text-input" placeholder="e.g. Study" />` +
       `<button type="submit" class="btn btn-primary">Pair device</button>` +
       `</div>` +
@@ -658,6 +751,18 @@
   function renderDiscovered() {
     const items = state.discoveredDevices;
     els.discoveredEmpty.classList.toggle("hidden", items.length > 0);
+
+    if (items.length === 0) {
+      els.dockUnpairedVal.textContent = "None on local network";
+      els.dockUnpairedSub.textContent = "Discover or register a simulated speaker";
+    } else if (items.length === 1) {
+      const first = items[0];
+      els.dockUnpairedVal.textContent = `1 discovered · ${first.display_name || first.device_id}`;
+      els.dockUnpairedSub.textContent = `${first.device_id} · Ready to pair`;
+    } else {
+      els.dockUnpairedVal.textContent = `${items.length} speakers discovered`;
+      els.dockUnpairedSub.textContent = "Assign each speaker to a room";
+    }
 
     const existingMap = new Map();
     for (const node of els.discoveredList.children) {
@@ -692,9 +797,14 @@
   function renderDiagnostics(report) {
     if (!report || !report.services) return;
     hideAlert(els.diagnosticsFeedback);
+    let allOk = true;
+    const latParts = [];
+
     for (const key of ["hermes", "gpt_live"]) {
       const svc = report.services[key];
       if (!svc) continue;
+      if (!svc.ok) allOk = false;
+
       const badge = document.querySelector(`[data-diag-badge="${key}"]`);
       const strip = document.querySelector(`[data-strip-status="${key}"]`);
       const summary = document.querySelector(`[data-diag-summary="${key}"]`);
@@ -708,30 +818,17 @@
         badge.classList.add(svc.ok ? "badge-ok" : "badge-fault");
       }
       if (strip) {
-        strip.textContent = svc.ok
-          ? latencyText ? `Connected · ${latencyText}` : "Connected"
-          : "Fault";
-        strip.className = `telemetry-val ${svc.ok ? "tone-voice" : "tone-fault"}`;
+        strip.textContent = svc.ok ? (latencyText || "Connected") : "Fault";
+        strip.className = `eq-metric-val mono ${svc.ok ? "tone-voice" : "tone-fault"}`;
       }
       if (summary) summary.textContent = svc.summary || (svc.ok ? "Healthy" : "Unavailable");
+      latParts.push(`${key === "hermes" ? "Hermes" : "Live"} ${svc.ok ? (latencyText || "ok") : "fault"}`);
     }
-  }
 
-  function updateInactivityReadout(seconds) {
-    const num = Number(seconds);
-    if (!Number.isFinite(num) || num <= 0) {
-      els.inactivityMinutesReadout.textContent = "—";
-      return;
-    }
-    if (num >= 3600 && num % 3600 === 0) {
-      const hrs = num / 3600;
-      els.inactivityMinutesReadout.textContent = `${hrs} hr`;
-    } else if (num >= 60) {
-      const mins = num / 60;
-      els.inactivityMinutesReadout.textContent =
-        Number.isInteger(mins) ? `${mins} min` : `${mins.toFixed(1)} min`;
-    } else {
-      els.inactivityMinutesReadout.textContent = `${num} s`;
+    els.dockDiagVal.textContent = allOk ? "All systems ready" : "Attention needed";
+    els.dockDiagVal.className = allOk ? "tone-voice" : "tone-fault";
+    if (latParts.length > 0) {
+      els.dockDiagSub.textContent = latParts.join(" · ");
     }
   }
 
@@ -754,8 +851,10 @@
     }
     if (force || !state.timeoutsDirty.inactivity) {
       els.inactivityTimeoutInput.value = String(timeouts.room_inactivity_timeout_s);
-      updateInactivityReadout(timeouts.room_inactivity_timeout_s);
+      els.inactivityMinutesReadout.textContent = formatDurationCompact(timeouts.room_inactivity_timeout_s);
     }
+    els.dockTimeoutsVal.textContent =
+      `${timeouts.silence_timeout_s} s / ${formatDurationCompact(timeouts.room_inactivity_timeout_s)}`;
     syncPresetHighlights();
   }
 
@@ -791,6 +890,7 @@
 
   async function runDiagnostics() {
     els.checkConnectionsBtn.disabled = true;
+    els.panelCheckConnectionsBtn.disabled = true;
     hideAlert(els.diagnosticsFeedback);
     for (const key of ["hermes", "gpt_live"]) {
       const badge = document.querySelector(`[data-diag-badge="${key}"]`);
@@ -801,7 +901,7 @@
       }
       if (strip) {
         strip.textContent = "Checking…";
-        strip.className = "telemetry-val";
+        strip.className = "eq-metric-val mono";
       }
     }
     try {
@@ -822,13 +922,16 @@
             badge.classList.add("badge-fault");
           }
           if (strip) {
-            strip.textContent = "Check failed";
-            strip.className = "telemetry-val tone-fault";
+            strip.textContent = "Fault";
+            strip.className = "eq-metric-val mono tone-fault";
           }
         }
+        els.dockDiagVal.textContent = "Check failed";
+        els.dockDiagVal.className = "tone-fault";
       }
     } finally {
       els.checkConnectionsBtn.disabled = false;
+      els.panelCheckConnectionsBtn.disabled = false;
     }
   }
 
@@ -861,8 +964,8 @@
     closeAdminSocket();
     if (!state.authenticated) return;
     setFeedState("connecting");
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/admin`);
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/admin`);
     state.ws = ws;
 
     ws.addEventListener("open", () => {
@@ -872,36 +975,53 @@
 
     ws.addEventListener("message", (event) => {
       if (state.ws !== ws) return;
-      let msg = null;
-      try { msg = JSON.parse(event.data); } catch { return; }
-      if (!msg || typeof msg !== "object") return;
-      if (msg.type === "snapshot") {
-        applyDevicesPayload(msg.devices, msg.discovered_devices);
-        renderTimeouts(msg.timeouts);
-      } else if (msg.type === "device_updated" && Array.isArray(msg.devices)) {
-        applyDevicesPayload(
-          msg.devices.filter((d) => d.paired),
-          msg.devices.filter((d) => !d.paired)
-        );
-      } else if (msg.type === "settings_updated" && msg.timeouts) {
-        renderTimeouts(msg.timeouts);
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "snapshot") {
+          applyDevicesPayload(msg.devices, msg.discovered_devices);
+          if (msg.timeouts) renderTimeouts(msg.timeouts);
+        } else if (msg.type === "device_update" && msg.device) {
+          const stamped = { ...msg.device, _receivedAtMs: Date.now() };
+          if (stamped.paired) {
+            state.discoveredDevices = state.discoveredDevices.filter(
+              (d) => d.device_id !== stamped.device_id
+            );
+            const idx = state.devices.findIndex((d) => d.device_id === stamped.device_id);
+            if (idx >= 0) state.devices[idx] = stamped;
+            else state.devices.push(stamped);
+          } else {
+            state.devices = state.devices.filter((d) => d.device_id !== stamped.device_id);
+            const idx = state.discoveredDevices.findIndex(
+              (d) => d.device_id === stamped.device_id
+            );
+            if (idx >= 0) state.discoveredDevices[idx] = stamped;
+            else state.discoveredDevices.push(stamped);
+          }
+          renderRooms();
+          renderDiscovered();
+        } else if (msg.type === "timeouts_updated" && msg.timeouts) {
+          renderTimeouts(msg.timeouts);
+        }
+      } catch {
+        /* ignore malformed ws frame */
       }
     });
 
-    ws.addEventListener("close", (event) => {
-      if (state.ws !== ws || !state.authenticated) return;
-      if (event && event.code === 4401) {
+    ws.addEventListener("close", (ev) => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      if (ev.code === 4401) {
         setAuthenticated(false, true);
         return;
       }
-      setFeedState("reconnecting");
-      state.reconnectTimer = setTimeout(() => {
-        if (state.authenticated) connectAdminSocket();
-      }, 2500);
+      if (state.authenticated) {
+        setFeedState("reconnecting");
+        state.reconnectTimer = setTimeout(connectAdminSocket, 2500);
+      }
     });
   }
 
-  // Event bindings
+  // Event Listeners
   els.themeToggle.addEventListener("click", toggleTheme);
   els.authThemeToggle.addEventListener("click", toggleTheme);
 
@@ -910,6 +1030,7 @@
     els.tokenInput.type = showing ? "password" : "text";
     els.toggleTokenVis.textContent = showing ? "Show" : "Hide";
     els.toggleTokenVis.setAttribute("aria-pressed", showing ? "false" : "true");
+    els.tokenInput.focus();
   });
 
   els.loginForm.addEventListener("submit", async (e) => {
@@ -922,19 +1043,12 @@
       return;
     }
     els.loginSubmit.disabled = true;
-    try {
-      const res = await apiFetch("/api/admin/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ token }),
-      });
-      if (!res.ok) {
-        showAlert(
-          els.loginError,
-          (res.body && res.body.message) || "Sign in failed. Check your admin token.",
-          "fault"
-        );
-        return;
-      }
+    const res = await apiFetch("/api/admin/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+    els.loginSubmit.disabled = false;
+    if (res.ok) {
       els.tokenInput.value = "";
       els.tokenInput.type = "password";
       els.toggleTokenVis.textContent = "Show";
@@ -942,79 +1056,109 @@
       setAuthenticated(true, true);
       await loadOverview();
       connectAdminSocket();
-    } finally {
-      els.loginSubmit.disabled = false;
+    } else {
+      showAlert(
+        els.loginError,
+        (res.body && res.body.message) || "Invalid admin token.",
+        "fault"
+      );
+      els.tokenInput.focus();
     }
   });
-  els.loginSubmit.disabled = false;
 
   els.signoutBtn.addEventListener("click", async () => {
     await apiFetch("/api/admin/auth/logout", { method: "POST" });
     setAuthenticated(false, true);
   });
 
-  els.refreshAllBtn.addEventListener("click", () => { loadOverview(); });
-  els.checkConnectionsBtn.addEventListener("click", () => { runDiagnostics(); });
+  els.checkConnectionsBtn.addEventListener("click", runDiagnostics);
+  els.panelCheckConnectionsBtn.addEventListener("click", runDiagnostics);
+  els.refreshAllBtn.addEventListener("click", loadOverview);
 
   els.emptySimTrigger.addEventListener("click", () => {
+    state.lastTriggerEl = els.emptySimTrigger;
+    showInspectorPanel("unpaired", { moveFocus: false });
     els.simDetails.open = true;
-    els.simDeviceId.scrollIntoView({ behavior: "auto", block: "nearest" });
     els.simDeviceId.focus();
   });
 
+  // Channel row click / View device button
   els.roomsGrid.addEventListener("click", (e) => {
     const btn = e.target.closest('[data-action="view-device"]');
-    if (!btn) return;
-    const deviceId = btn.dataset.deviceId;
-    const found = state.devices.find((d) => d.device_id === deviceId);
-    if (found) {
-      state.drawerTriggerDeviceId = deviceId;
-      populateDrawer(found, true);
-      renderRooms();
-      els.drawerHeading.focus();
+    if (btn && btn.dataset.deviceId) {
+      openDeviceInspector(btn.dataset.deviceId, btn);
+      return;
+    }
+    const row = e.target.closest(".channel-row");
+    if (row && row.dataset.deviceId) {
+      const rowBtn = row.querySelector('[data-action="view-device"]');
+      openDeviceInspector(row.dataset.deviceId, rowBtn || row);
     }
   });
 
-  els.closeDrawerBtn.addEventListener("click", () => { closeDrawer(true); });
-  els.drawerBackdrop.addEventListener("click", () => { closeDrawer(true); });
+  // Bottom dock buttons toggle flush right split panels
+  for (const dockBtn of [els.dockUnpaired, els.dockTimeouts, els.dockDiagnostics]) {
+    dockBtn.addEventListener("click", () => {
+      const targetPanel = dockBtn.dataset.dockPanel;
+      if (state.splitPanel === targetPanel) {
+        closeInspector(true);
+      } else {
+        state.selectedDeviceId = null;
+        state.lastTriggerEl = dockBtn;
+        showInspectorPanel(targetPanel, { moveFocus: true });
+      }
+    });
+  }
+
+  els.closeInspectorBtn.addEventListener("click", () => closeInspector(true));
+
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.selectedDeviceId) {
-      closeDrawer(true);
+    if (e.key === "Escape" && state.splitPanel) {
+      closeInspector(true);
     }
   });
 
-  els.drawerRoomInput.addEventListener("input", () => { state.drawerDirty.room = true; });
+  els.drawerRoomInput.addEventListener("input", () => {
+    state.drawerDirty.room = true;
+  });
+
   els.drawerVolumeInput.addEventListener("input", () => {
     state.drawerDirty.volume = true;
     els.drawerVolumeValue.textContent = `${els.drawerVolumeInput.value}%`;
-    updateRangeFill(els.drawerVolumeInput);
+    setRangeFill(els.drawerVolumeInput);
   });
+
   els.drawerSensitivityInput.addEventListener("input", () => {
     state.drawerDirty.sensitivity = true;
     els.drawerSensitivityValue.textContent = Number(els.drawerSensitivityInput.value).toFixed(2);
-    updateRangeFill(els.drawerSensitivityInput);
+    setRangeFill(els.drawerSensitivityInput);
   });
 
   els.assignRoomForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.selectedDeviceId) return;
+    hideAlert(els.drawerFeedback);
     const roomId = els.drawerRoomInput.value.trim();
-    if (!roomId) return;
+    if (!roomId) {
+      showAlert(els.drawerFeedback, "Room name cannot be empty.", "fault");
+      return;
+    }
     const res = await apiFetch(
       `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/room`,
       { method: "POST", body: JSON.stringify({ room_id: roomId }) }
     );
     if (res.ok && res.body) {
       state.drawerDirty.room = false;
-      const msg = res.body.delivered
-        ? `Assigned to ${roomId} and sent to speaker.`
-        : `Assigned to ${roomId} on the bridge; will apply when speaker reconnects.`;
+      const msg =
+        res.body.delivered === false
+          ? `Saved room assignment (${roomId}). Speaker is offline and will update when it reconnects.`
+          : `Assigned speaker to ${roomId}.`;
       showAlert(els.drawerFeedback, msg, "ok");
       await loadOverview();
     } else if (res.status !== 401) {
       showAlert(
         els.drawerFeedback,
-        (res.body && res.body.message) || "Failed to update room assignment.",
+        (res.body && res.body.message) || "Failed to assign room.",
         "fault"
       );
     }
@@ -1023,6 +1167,7 @@
   els.volumeForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.selectedDeviceId) return;
+    hideAlert(els.drawerFeedback);
     const volume = Number.parseInt(els.drawerVolumeInput.value, 10);
     const res = await apiFetch(
       `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/volume`,
@@ -1030,10 +1175,12 @@
     );
     if (res.ok && res.body) {
       state.drawerDirty.volume = false;
-      const msg = res.body.delivered
-        ? `Set speaker volume to ${volume}%.`
-        : `Saved ${volume}% volume on the bridge; will apply when speaker reconnects.`;
+      const msg =
+        res.body.delivered === false
+          ? `Saved volume ${volume}%. Speaker is offline and will apply it when reconnected.`
+          : `Updated speaker volume to ${volume}%.`;
       showAlert(els.drawerFeedback, msg, "ok");
+      await loadOverview();
     } else if (res.status !== 401) {
       showAlert(
         els.drawerFeedback,
@@ -1044,64 +1191,81 @@
   });
 
   els.playTestAudioBtn.addEventListener("click", async () => {
-    if (!state.selectedDeviceId) return;
-    const res = await apiFetch(
-      `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/test-audio`,
-      { method: "POST", body: JSON.stringify({}) }
-    );
-    if (res.ok) {
-      showAlert(els.drawerFeedback, "Test audio sent to speaker.", "ok");
-    } else if (res.status !== 401) {
-      showAlert(
-        els.drawerFeedback,
-        (res.body && res.body.message) || "Could not send test audio to speaker.",
-        "fault"
+    if (!state.selectedDeviceId || els.playTestAudioBtn.disabled) return;
+    hideAlert(els.drawerFeedback);
+    els.playTestAudioBtn.disabled = true;
+    try {
+      const res = await apiFetch(
+        `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/test-audio`,
+        { method: "POST", body: JSON.stringify({}) }
       );
+      if (res.ok) {
+        showAlert(els.drawerFeedback, "Sent test chime to this speaker.", "ok");
+      } else if (res.status !== 401) {
+        showAlert(
+          els.drawerFeedback,
+          (res.body && res.body.message) || "Failed to play test audio.",
+          "fault"
+        );
+      }
+    } finally {
+      const dev = state.devices.find((d) => d.device_id === state.selectedDeviceId);
+      const isOffline = !dev || dev.connected === false || dev.state === "offline";
+      els.playTestAudioBtn.disabled = isOffline;
     }
   });
 
   els.sensitivityForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.selectedDeviceId) return;
-    const sensitivity = Number.parseFloat(els.drawerSensitivityInput.value);
+    hideAlert(els.drawerFeedback);
+    const wakeSensitivity = Number.parseFloat(els.drawerSensitivityInput.value);
     const res = await apiFetch(
       `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/wake-sensitivity`,
-      { method: "POST", body: JSON.stringify({ wake_sensitivity: sensitivity }) }
+      { method: "POST", body: JSON.stringify({ wake_sensitivity: wakeSensitivity }) }
     );
     if (res.ok && res.body) {
       state.drawerDirty.sensitivity = false;
-      const msg = res.body.delivered
-        ? `Updated wake-word sensitivity to ${sensitivity.toFixed(2)}.`
-        : `Saved wake-word sensitivity ${sensitivity.toFixed(2)} on the bridge; will apply when speaker reconnects.`;
+      const msg =
+        res.body.delivered === false
+          ? `Saved wake-word sensitivity ${wakeSensitivity.toFixed(2)}. Speaker is offline and will apply it when reconnected.`
+          : `Updated wake-word sensitivity to ${wakeSensitivity.toFixed(2)}.`;
       showAlert(els.drawerFeedback, msg, "ok");
+      await loadOverview();
     } else if (res.status !== 401) {
       showAlert(
         els.drawerFeedback,
-        (res.body && res.body.message) || "Failed to update wake-word sensitivity.",
+        (res.body && res.body.message) || "Failed to update sensitivity.",
         "fault"
       );
     }
   });
 
   els.discoveredList.addEventListener("submit", async (e) => {
-    const form = e.target.closest("[data-pair-device-id]");
+    const form = e.target.closest("form[data-pair-device-id]");
     if (!form) return;
     e.preventDefault();
+    hideAlert(els.discoveredFeedback);
     const deviceId = form.dataset.pairDeviceId;
     const roomInput = form.querySelector('input[name="room_id"]');
-    const roomId = roomInput ? roomInput.value.trim() : "";
-    const res = await apiFetch(`/api/admin/devices/${encodeURIComponent(deviceId)}/pair`, {
-      method: "POST",
-      body: JSON.stringify({ room_id: roomId || null }),
-    });
+    const roomId = roomInput.value.trim();
+    if (!roomId) {
+      showAlert(els.discoveredFeedback, "Enter a room name before pairing.", "fault");
+      roomInput.focus();
+      return;
+    }
+    const res = await apiFetch(
+      `/api/admin/devices/${encodeURIComponent(deviceId)}/pair`,
+      { method: "POST", body: JSON.stringify({ room_id: roomId }) }
+    );
     if (res.ok) {
       state.discoveredDrafts.delete(deviceId);
-      showAlert(els.discoveredFeedback, `Paired speaker ${deviceId}.`, "ok");
+      showAlert(els.discoveredFeedback, `Paired speaker into ${roomId}.`, "ok");
       await loadOverview();
     } else if (res.status !== 401) {
       showAlert(
         els.discoveredFeedback,
-        (res.body && res.body.message) || "Failed to pair device.",
+        (res.body && res.body.message) || "Failed to pair speaker.",
         "fault"
       );
     }
@@ -1109,20 +1273,25 @@
 
   els.discoverSimForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    hideAlert(els.discoveredFeedback);
     const deviceId = els.simDeviceId.value.trim();
     const displayName = els.simDeviceName.value.trim();
-    if (!deviceId) return;
+    if (!deviceId) {
+      showAlert(els.discoveredFeedback, "Enter a device ID to register.", "fault");
+      els.simDeviceId.focus();
+      return;
+    }
+    const payload = { device_id: deviceId };
+    if (displayName) payload.display_name = displayName;
     const res = await apiFetch("/api/admin/devices/discover", {
       method: "POST",
-      body: JSON.stringify({
-        device_id: deviceId,
-        display_name: displayName || deviceId,
-      }),
+      body: JSON.stringify(payload),
     });
     if (res.ok) {
       els.simDeviceId.value = "";
       els.simDeviceName.value = "";
-      showAlert(els.discoveredFeedback, `Discovered speaker ${deviceId}.`, "ok");
+      els.simDetails.open = false;
+      showAlert(els.discoveredFeedback, `Registered discovered speaker ${deviceId}.`, "ok");
       await loadOverview();
     } else if (res.status !== 401) {
       showAlert(
@@ -1145,7 +1314,7 @@
     if (inactBtn) {
       els.inactivityTimeoutInput.value = inactBtn.dataset.inactivityPreset;
       state.timeoutsDirty.inactivity = true;
-      updateInactivityReadout(inactBtn.dataset.inactivityPreset);
+      els.inactivityMinutesReadout.textContent = formatDurationCompact(els.inactivityTimeoutInput.value);
       syncPresetHighlights();
     }
   });
@@ -1157,7 +1326,7 @@
 
   els.inactivityTimeoutInput.addEventListener("input", () => {
     state.timeoutsDirty.inactivity = true;
-    updateInactivityReadout(els.inactivityTimeoutInput.value);
+    els.inactivityMinutesReadout.textContent = formatDurationCompact(els.inactivityTimeoutInput.value);
     syncPresetHighlights();
   });
 

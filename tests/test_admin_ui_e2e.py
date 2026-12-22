@@ -940,18 +940,21 @@ async def test_admin_ui_assets_aurora_gold_design_and_scope_exclusions() -> None
                 assert served_icon == (REPO_ROOT / "assets/icons/icon.svg").read_text(encoding="utf-8").strip()
                 assert served_favicon == (REPO_ROOT / "assets/icons/favicon.svg").read_text(encoding="utf-8").strip()
 
-                # Aurora Gold light & dark tokens and accessibility rules from DESIGN.md.
+                # Aurora Gold Channel Rack x Split Workbench tokens & accessibility rules from DESIGN.md.
                 for token in (
-                    "#102438",
-                    "#486175",
-                    "#145EA8",
+                    "#0C1C26",
+                    "#485B69",
+                    "#0F5A9C",
                     "#7CBBFA",
-                    "#006D60",
+                    "#006B5E",
                     "#58E9CE",
-                    "#844D00",
+                    "#874800",
                     "#FFCC66",
-                    "#AC3344",
-                    "#FFA7AC",
+                    "#A92D3E",
+                    "#FFA1A8",
+                    "#D49A18",
+                    "#080B0E",
+                    "#101419",
                     "outline-offset: 3px",
                     "min-height: 44px",
                 ):
