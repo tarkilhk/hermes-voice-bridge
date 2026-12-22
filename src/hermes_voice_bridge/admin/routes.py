@@ -1,0 +1,380 @@
+"""Protected ``/admin`` UI shell and ``/api/admin/*`` + ``/ws/admin`` HTTP/WebSocket routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from aiohttp import WSMsgType, web
+
+from hermes_voice_bridge.admin.auth import ADMIN_COOKIE_NAME, AdminAuthManager
+from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
+from hermes_voice_bridge.coordinator.session import VoiceCoordinator
+
+logger = logging.getLogger(__name__)
+
+ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "static"
+ADMIN_AUTH_APP_KEY: web.AppKey[AdminAuthManager] = web.AppKey("admin_auth", AdminAuthManager)
+ADMIN_DIAGNOSTICS_APP_KEY: web.AppKey[AdminDiagnosticsService] = web.AppKey(
+    "admin_diagnostics", AdminDiagnosticsService
+)
+
+
+async def _read_json_object(request: web.Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(
+            text='{"ok":false,"error":"invalid_json","message":"Request body must be valid JSON."}',
+            content_type="application/json",
+        ) from None
+    if not isinstance(data, dict):
+        raise web.HTTPBadRequest(
+            text='{"ok":false,"error":"invalid_payload","message":"JSON body must be an object."}',
+            content_type="application/json",
+        )
+    return data
+
+
+def _json_error(status: int, error: str, message: str) -> web.Response:
+    return web.json_response(
+        {"ok": False, "error": error, "message": message},
+        status=status,
+    )
+
+
+def mount_admin_routes(
+    app: web.Application,
+    *,
+    coordinator: VoiceCoordinator,
+    auth: AdminAuthManager | None = None,
+    diagnostics: AdminDiagnosticsService | None = None,
+    static_dir: Path = ADMIN_STATIC_DIR,
+) -> tuple[AdminAuthManager, AdminDiagnosticsService]:
+    """Mount the protected local admin UI and API routes onto an existing aiohttp ``app``."""
+    auth_mgr = auth or AdminAuthManager(coordinator.config.admin_token)
+    diag_svc = diagnostics or AdminDiagnosticsService(
+        coordinator.config,
+        coordinator.hermes,
+        coordinator.voice_engine,
+    )
+    app[ADMIN_AUTH_APP_KEY] = auth_mgr
+    app[ADMIN_DIAGNOSTICS_APP_KEY] = diag_svc
+    registry = coordinator.device_registry
+
+    async def handle_admin_index(_: web.Request) -> web.StreamResponse:
+        index_path = static_dir / "index.html"
+        if not index_path.is_file():
+            raise web.HTTPNotFound(text="Admin UI not found")
+        return web.FileResponse(index_path)
+
+    async def handle_auth_login(request: web.Request) -> web.Response:
+        if not auth_mgr.is_configured:
+            return _json_error(
+                401,
+                "admin_disabled",
+                "Admin access is disabled because ADMIN_TOKEN is not configured.",
+            )
+        payload = await _read_json_object(request)
+        token = payload.get("token")
+        if not isinstance(token, str) or not auth_mgr.verify_token(token):
+            return _json_error(401, "invalid_credentials", "Invalid admin token.")
+        session_id = auth_mgr.create_session()
+        resp = web.json_response({"ok": True, "authenticated": True})
+        auth_mgr.set_session_cookie(resp, session_id, request=request)
+        return resp
+
+    async def handle_auth_logout(request: web.Request) -> web.Response:
+        cookie = request.cookies.get(ADMIN_COOKIE_NAME)
+        auth_mgr.revoke_session(cookie)
+        resp = web.json_response({"ok": True, "authenticated": False})
+        auth_mgr.clear_session_cookie(resp)
+        return resp
+
+    async def handle_auth_me(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        return web.json_response({"ok": True, "authenticated": True})
+
+    async def handle_overview(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        run_diag = request.query.get("diagnostics", "1").lower() not in ("0", "false", "no")
+        diag_payload = await diag_svc.run_all() if run_diag else None
+        return web.json_response(
+            {
+                "ok": True,
+                "devices": registry.list_devices(paired=True),
+                "discovered_devices": registry.list_devices(paired=False),
+                "timeouts": coordinator.get_timeout_settings(),
+                "diagnostics": diag_payload,
+            }
+        )
+
+    async def handle_list_devices(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        return web.json_response(
+            {
+                "ok": True,
+                "devices": registry.list_devices(paired=True),
+                "discovered_devices": registry.list_devices(paired=False),
+                "all_devices": registry.list_devices(),
+            }
+        )
+
+    async def handle_discover_device(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        payload = await _read_json_object(request)
+        device_id = payload.get("device_id")
+        if not isinstance(device_id, str) or not device_id.strip():
+            return _json_error(400, "invalid_device_id", "device_id must be a non-empty string.")
+        display_name = payload.get("display_name")
+        if display_name is not None and not isinstance(display_name, str):
+            return _json_error(400, "invalid_display_name", "display_name must be a string.")
+        room_id = payload.get("room_id")
+        if room_id is not None and not isinstance(room_id, str):
+            return _json_error(400, "invalid_room_id", "room_id must be a string.")
+
+        record = await registry.announce_discovered(
+            device_id.strip(),
+            display_name=display_name,
+            room_id=room_id.strip() if isinstance(room_id, str) and room_id.strip() else None,
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            },
+            status=201,
+        )
+
+    async def handle_pair_device(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        device_id = request.match_info["device_id"].strip()
+        payload = await _read_json_object(request) if request.can_read_body else {}
+        room_id = payload.get("room_id")
+        if room_id is not None and not isinstance(room_id, str):
+            return _json_error(400, "invalid_room_id", "room_id must be a string.")
+        display_name = payload.get("display_name")
+        if display_name is not None and not isinstance(display_name, str):
+            return _json_error(400, "invalid_display_name", "display_name must be a string.")
+        try:
+            record = await coordinator.pair_device(
+                device_id,
+                room_id=room_id,
+                display_name=display_name,
+            )
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_assign_room(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        device_id = request.match_info["device_id"].strip()
+        payload = await _read_json_object(request)
+        room_id = payload.get("room_id")
+        if not isinstance(room_id, str) or not room_id.strip():
+            return _json_error(400, "invalid_room_id", "room_id must be a non-empty string.")
+        try:
+            record = await coordinator.reassign_device_room(device_id, room_id.strip())
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        except ValueError as exc:
+            return _json_error(400, "invalid_room_id", str(exc))
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_set_volume(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        device_id = request.match_info["device_id"].strip()
+        payload = await _read_json_object(request)
+        volume = payload.get("volume")
+        try:
+            record = await registry.set_volume(device_id, volume)  # type: ignore[arg-type]
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        except ValueError as exc:
+            return _json_error(400, "invalid_volume", str(exc))
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_test_audio(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        device_id = request.match_info["device_id"].strip()
+        try:
+            record = await registry.play_test_audio(device_id)
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_wake_sensitivity(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        device_id = request.match_info["device_id"].strip()
+        payload = await _read_json_object(request)
+        sensitivity = payload.get("wake_sensitivity")
+        try:
+            record = await registry.set_wake_sensitivity(
+                device_id, sensitivity  # type: ignore[arg-type]
+            )
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        except ValueError as exc:
+            return _json_error(400, "invalid_wake_sensitivity", str(exc))
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_diagnostics(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        report = await diag_svc.run_all()
+        return web.json_response(report)
+
+    async def handle_get_timeouts(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        return web.json_response({"ok": True, "timeouts": coordinator.get_timeout_settings()})
+
+    async def handle_update_timeouts(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        payload = await _read_json_object(request)
+        silence_val = payload.get("silence_timeout_s")
+        inactivity_val = payload.get("room_inactivity_timeout_s")
+        if silence_val is None and inactivity_val is None:
+            return _json_error(
+                400,
+                "missing_timeout_fields",
+                "Provide silence_timeout_s and/or room_inactivity_timeout_s.",
+            )
+        for name, val in (
+            ("silence_timeout_s", silence_val),
+            ("room_inactivity_timeout_s", inactivity_val),
+        ):
+            if val is not None and (
+                isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0
+            ):
+                return _json_error(400, "invalid_timeout", f"{name} must be a positive number.")
+        try:
+            updated = await coordinator.update_timeout_settings(
+                silence_timeout_s=float(silence_val) if silence_val is not None else None,
+                room_inactivity_timeout_s=(
+                    float(inactivity_val) if inactivity_val is not None else None
+                ),
+            )
+        except ValueError as exc:
+            return _json_error(400, "invalid_timeout", str(exc))
+        return web.json_response({"ok": True, "timeouts": updated})
+
+    async def handle_admin_ws(request: web.Request) -> web.StreamResponse:
+        auth_mgr.require_auth(request)
+        ws = web.WebSocketResponse(heartbeat=30.0)
+        await ws.prepare(request)
+
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+
+        def _on_event(event: dict[str, Any]) -> None:
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            queue.put_nowait(event)
+
+        unsub = registry.subscribe(_on_event)
+
+        async def _writer() -> None:
+            try:
+                await ws.send_str(
+                    json.dumps(
+                        {
+                            "type": "snapshot",
+                            "devices": registry.list_devices(paired=True),
+                            "discovered_devices": registry.list_devices(paired=False),
+                            "timeouts": coordinator.get_timeout_settings(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                while not ws.closed:
+                    event = await queue.get()
+                    if ws.closed:
+                        break
+                    await ws.send_str(json.dumps(event, ensure_ascii=False))
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                return
+
+        writer_task = asyncio.create_task(_writer(), name="admin-ws-writer")
+        try:
+            async for msg in ws:
+                if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
+                    break
+                if msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            unsub()
+            writer_task.cancel()
+            try:
+                await writer_task
+            except asyncio.CancelledError:
+                pass
+        return ws
+
+    app.router.add_get("/admin", handle_admin_index)
+    app.router.add_get("/admin/", handle_admin_index)
+    if static_dir.is_dir():
+        app.router.add_static("/admin/static", static_dir, show_index=False)
+
+    app.router.add_post("/api/admin/auth/login", handle_auth_login)
+    app.router.add_post("/api/admin/auth/logout", handle_auth_logout)
+    app.router.add_get("/api/admin/auth/me", handle_auth_me)
+    app.router.add_get("/api/admin/overview", handle_overview)
+    app.router.add_get("/api/admin/devices", handle_list_devices)
+    app.router.add_post("/api/admin/devices/discover", handle_discover_device)
+    app.router.add_post("/api/admin/devices/{device_id}/pair", handle_pair_device)
+    app.router.add_post("/api/admin/devices/{device_id}/room", handle_assign_room)
+    app.router.add_post("/api/admin/devices/{device_id}/volume", handle_set_volume)
+    app.router.add_post("/api/admin/devices/{device_id}/test-audio", handle_test_audio)
+    app.router.add_post(
+        "/api/admin/devices/{device_id}/wake-sensitivity", handle_wake_sensitivity
+    )
+    app.router.add_get("/api/admin/diagnostics", handle_diagnostics)
+    app.router.add_get("/api/admin/settings/timeouts", handle_get_timeouts)
+    app.router.add_patch("/api/admin/settings/timeouts", handle_update_timeouts)
+    app.router.add_post("/api/admin/settings/timeouts", handle_update_timeouts)
+    app.router.add_get("/ws/admin", handle_admin_ws)
+
+    return auth_mgr, diag_svc

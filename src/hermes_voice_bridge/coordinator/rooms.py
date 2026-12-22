@@ -289,6 +289,13 @@ class RoomCoordinator:
     def inactivity_timeout_s(self) -> float:
         return self._inactivity_timeout_s
 
+    def set_inactivity_timeout_s(self, value: float) -> float:
+        """Update the Room conversation inactivity window at runtime."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+            raise ValueError(f"inactivity_timeout_s must be positive, got {value!r}")
+        self._inactivity_timeout_s = float(value)
+        return self._inactivity_timeout_s
+
     @property
     def state_path(self) -> Path | None:
         return self._state_path

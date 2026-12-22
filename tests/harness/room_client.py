@@ -43,6 +43,7 @@ class SimulatedRoomClient:
         self.playback_flushes: list[dict[str, Any]] = []
         self.session_ended_events: list[dict[str, Any]] = []
         self.room_statuses: list[dict[str, Any]] = []
+        self.admin_commands: list[dict[str, Any]] = []
         self.received_audio_chunks: list[bytes] = []
         self.total_received_audio_bytes: int = 0
         self.closed_by_server: bool = False
@@ -119,6 +120,51 @@ class SimulatedRoomClient:
 
     async def playback_done(self) -> None:
         await self.send_control({"type": "playback_done"})
+
+    async def send_telemetry(
+        self,
+        *,
+        state: str | None = None,
+        capture_mode: str | None = None,
+        volume: int | None = None,
+        wake_sensitivity: float | None = None,
+        missing_report: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {"type": "device_telemetry"}
+        if state is not None:
+            payload["state"] = state
+        if capture_mode is not None:
+            payload["capture_mode"] = capture_mode
+        if volume is not None:
+            payload["volume"] = volume
+        if wake_sensitivity is not None:
+            payload["wake_sensitivity"] = wake_sensitivity
+        if missing_report:
+            payload["missing_report"] = True
+        await self.send_control(payload)
+
+    async def connect_as_device(
+        self,
+        *,
+        display_name: str | None = None,
+        room_id: str | None = None,
+        paired: bool = False,
+    ) -> None:
+        if self.is_connected:
+            return
+        ws_base = self.base_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
+        params: dict[str, str] = {"paired": "true" if paired else "false"}
+        if display_name:
+            params["name"] = display_name
+        if room_id:
+            params["room_id"] = room_id
+        url = f"{ws_base}/ws/device/{self.device_id}?{urlencode(params)}"
+        self._http = aiohttp.ClientSession()
+        self._ws = await self._http.ws_connect(url)
+        self._reader_task = asyncio.create_task(
+            self._reader_loop(),
+            name=f"sim-device-reader-{self.device_id}",
+        )
 
     async def wait_for_control(
         self,
@@ -207,6 +253,8 @@ class SimulatedRoomClient:
                             self.session_ended_events.append(frame)
                         elif ftype == "room_status":
                             self.room_statuses.append(frame)
+                        elif ftype == "admin_command":
+                            self.admin_commands.append(frame)
                         self._condition.notify_all()
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSE,

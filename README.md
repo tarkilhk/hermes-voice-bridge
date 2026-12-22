@@ -4,7 +4,7 @@
 
 Talk to your existing Hermes agent through inexpensive, programmable speakers in different rooms. Each device listens locally for a wake word. Once activated, GPT-Live handles two-way speech and Hermes answers questions, uses tools and applies its usual approval policy. Home Assistant is optional.
 
-**Status: Milestone 1 implemented and verified offline (live ChatGPT subscription run pending).** The headless Docker bridge, two-room browser simulator, pre-connect audio buffering, slow-delegation resilience, room conversation continuity, and natural-language room handoffs pass all automated offline and Docker container E2E checks against local loopback harnesses. Live ChatGPT subscription verification against an unmodified `hermes gateway` requires an operator run — see [Milestone 1 verification report & live runbook](docs/verification/milestone-1.md).
+**Status: Milestone 1 live-verified; Milestone 3 (Protected Local Admin UI) implemented and verified.** The headless Docker bridge, two-room browser simulator (`/`), protected local admin console (`/admin`), pre-connect audio buffering, slow-delegation resilience, room conversation continuity, and natural-language room handoffs pass all automated offline and Docker container E2E checks. Milestone 1 has also been live-verified against unmodified Hermes `1.0.8` and ChatGPT subscription `gpt-live-1.1-codex` — see [Milestone 1 verification report & live runbook](docs/verification/milestone-1.md).
 
 ## Quick start (offline tests and Docker)
 
@@ -24,13 +24,18 @@ To run the headless bridge against your own unmodified `hermes gateway` (`voice.
 ```bash
 export HERMES_BASE_URL="http://host.docker.internal:8080"
 export HERMES_SESSION_TOKEN="<your-HERMES_DASHBOARD_SESSION_TOKEN>"
+export ADMIN_TOKEN="<choose-a-strong-local-admin-token>"  # optional; /api/admin/* fails closed if unset
 docker compose up --build
 ```
+
+Then open:
+- `http://127.0.0.1:8765/` for the temporary two-room browser simulator.
+- `http://127.0.0.1:8765/admin` for the protected local Admin UI (rooms, speaker states, separate cloud mic transmission status, pairing/controls, independent Hermes/GPT-Live diagnostics, and independent timeouts).
 
 ## Start here
 
 - [Design and acceptance checks](docs/design.md) define the agreed behaviour, including interruptions, memory, room handoffs and timeouts.
-- [Local admin UI](docs/admin-ui.md) describes a future milestone for managing physical speakers and checking connectivity.
+- [Local admin UI](docs/admin-ui.md) specifies the protected local console (`/admin`) for managing rooms, speakers, cloud mic status, diagnostics, and timeouts.
 - [Visual design guide](DESIGN.md) shows the Aurora Gold palette, room controls and microphone privacy indicators in light and dark themes.
 - [Glossary](GLOSSARY.md) distinguishes a live voice connection from a room conversation.
 - [Milestone 1 verification report & live runbook](docs/verification/milestone-1.md) maps every acceptance check to offline test results and provides the operator runbook for live ChatGPT subscription testing.

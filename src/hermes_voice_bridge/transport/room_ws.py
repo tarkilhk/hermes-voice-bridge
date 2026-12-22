@@ -9,6 +9,9 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
+from hermes_voice_bridge.admin.auth import AdminAuthManager
+from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
+from hermes_voice_bridge.admin.routes import mount_admin_routes
 from hermes_voice_bridge.coordinator.session import VoiceCoordinator
 
 logger = logging.getLogger(__name__)
@@ -42,6 +45,8 @@ def create_room_app(
     coordinator: VoiceCoordinator,
     *,
     static_dir: Path = STATIC_DIR,
+    admin_auth: AdminAuthManager | None = None,
+    admin_diagnostics: AdminDiagnosticsService | None = None,
 ) -> web.Application:
     """Create the ``aiohttp.web.Application`` for the thin room audio WebSocket protocol."""
     app = web.Application()
@@ -65,6 +70,12 @@ def create_room_app(
             raise web.HTTPNotFound(text="Simulator UI not found")
         return web.FileResponse(index_path)
 
+    def _effective_room_id(device_id: str, fallback_room_id: str | None) -> str | None:
+        rec = coordinator.device_registry.get_device(device_id)
+        if rec is not None and rec.room_id:
+            return str(rec.room_id)
+        return fallback_room_id
+
     async def handle_room_ws(request: web.Request) -> web.StreamResponse:
         room_id = request.match_info["room_id"].strip()
         if not room_id:
@@ -72,40 +83,118 @@ def create_room_app(
 
         query_device_id = request.query.get("device_id")
         device_id = query_device_id.strip() if query_device_id and query_device_id.strip() else None
+        effective_device_id = device_id or f"{room_id}-device"
+        display_name = request.query.get("name")
+        report_telemetry = request.query.get("report_telemetry", "1").lower() not in (
+            "0",
+            "false",
+            "no",
+        )
 
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
         sink = WebSocketRoomSink(ws)
 
-        await coordinator.attach_room(room_id, sink, device_id=device_id)
+        await coordinator.attach_room(
+            room_id,
+            sink,
+            device_id=device_id,
+            display_name=display_name,
+            paired=True,
+            report_telemetry=report_telemetry,
+        )
 
         try:
             async for msg in ws:
+                current_room_id = _effective_room_id(effective_device_id, room_id) or room_id
                 if msg.type == WSMsgType.BINARY:
-                    coordinator.push_room_audio(room_id, msg.data)
+                    coordinator.push_room_audio(current_room_id, msg.data)
                 elif msg.type == WSMsgType.TEXT:
                     await _handle_control_frame(
                         coordinator,
                         sink,
-                        room_id=room_id,
+                        room_id=current_room_id,
                         default_device_id=device_id,
+                        registered_device_id=effective_device_id,
                         raw=msg.data,
                     )
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
                     break
                 elif msg.type == WSMsgType.ERROR:
-                    logger.debug("Room %s WebSocket error: %s", room_id, ws.exception())
+                    logger.debug("Room %s WebSocket error: %s", current_room_id, ws.exception())
                     break
         finally:
-            await coordinator.detach_room(room_id, sink)
+            final_room_id = _effective_room_id(effective_device_id, room_id) or room_id
+            await coordinator.detach_room(final_room_id, sink)
+
+        return ws
+
+    async def handle_device_ws(request: web.Request) -> web.StreamResponse:
+        device_id = request.match_info["device_id"].strip()
+        if not device_id:
+            raise web.HTTPBadRequest(text="device_id must be non-empty")
+
+        display_name = request.query.get("name")
+        query_room = request.query.get("room_id")
+        initial_room = query_room.strip() if query_room and query_room.strip() else None
+        paired = request.query.get("paired", "false").lower() in ("1", "true", "yes")
+        report_telemetry = request.query.get("report_telemetry", "1").lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+
+        ws = web.WebSocketResponse(heartbeat=30.0)
+        await ws.prepare(request)
+        sink = WebSocketRoomSink(ws)
+
+        await coordinator.attach_device(
+            device_id,
+            sink,
+            room_id=initial_room,
+            display_name=display_name,
+            paired=paired,
+            report_telemetry=report_telemetry,
+        )
+
+        try:
+            async for msg in ws:
+                current_room_id = _effective_room_id(device_id, initial_room)
+                if msg.type == WSMsgType.BINARY:
+                    if current_room_id:
+                        coordinator.push_room_audio(current_room_id, msg.data)
+                elif msg.type == WSMsgType.TEXT:
+                    await _handle_control_frame(
+                        coordinator,
+                        sink,
+                        room_id=current_room_id,
+                        default_device_id=device_id,
+                        registered_device_id=device_id,
+                        raw=msg.data,
+                    )
+                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
+                    break
+                elif msg.type == WSMsgType.ERROR:
+                    logger.debug("Device %s WebSocket error: %s", device_id, ws.exception())
+                    break
+        finally:
+            await coordinator.detach_device(device_id, sink)
 
         return ws
 
     app.router.add_get("/healthz", handle_healthz)
     app.router.add_get("/", handle_index)
     app.router.add_get("/ws/room/{room_id}", handle_room_ws)
+    app.router.add_get("/ws/device/{device_id}", handle_device_ws)
     if static_dir.is_dir():
         app.router.add_static("/static", static_dir, show_index=False)
+
+    mount_admin_routes(
+        app,
+        coordinator=coordinator,
+        auth=admin_auth,
+        diagnostics=admin_diagnostics,
+    )
 
     return app
 
@@ -114,8 +203,9 @@ async def _handle_control_frame(
     coordinator: VoiceCoordinator,
     sink: WebSocketRoomSink,
     *,
-    room_id: str,
+    room_id: str | None,
     default_device_id: str | None,
+    registered_device_id: str,
     raw: str,
 ) -> None:
     try:
@@ -134,6 +224,15 @@ async def _handle_control_frame(
 
     frame_type = payload.get("type")
     if frame_type == "wake":
+        if not room_id:
+            await sink.send_json(
+                {
+                    "type": "alert",
+                    "code": "voice_error",
+                    "message": "Device must be paired and assigned to a room before waking.",
+                }
+            )
+            return
         frame_device = payload.get("device_id")
         effective_device = (
             frame_device.strip()
@@ -142,10 +241,24 @@ async def _handle_control_frame(
         )
         await coordinator.wake(room_id, device_id=effective_device)
     elif frame_type == "hangup":
-        await coordinator.hangup(room_id, reason="client_hangup")
+        if room_id:
+            await coordinator.hangup(room_id, reason="client_hangup")
     elif frame_type == "barge_in":
-        await coordinator.handle_barge_in(room_id, source="client_frame")
+        if room_id:
+            await coordinator.handle_barge_in(room_id, source="client_frame")
     elif frame_type == "playback_done":
-        await coordinator.handle_playback_done(room_id)
+        if room_id:
+            await coordinator.handle_playback_done(room_id)
+    elif frame_type == "device_telemetry":
+        await coordinator.device_registry.record_device_telemetry(
+            registered_device_id,
+            state=payload.get("state"),
+            capture_mode=payload.get("capture_mode"),
+            volume=payload.get("volume"),
+            wake_sensitivity=payload.get("wake_sensitivity"),
+            missing_report=bool(payload.get("missing_report", False)),
+        )
+    elif frame_type == "heartbeat":
+        await coordinator.device_registry.record_device_telemetry(registered_device_id)
     else:
         logger.debug("Ignoring unknown room control frame type %r for room %s", frame_type, room_id)

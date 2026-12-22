@@ -292,6 +292,13 @@ class VoiceResiliencePolicy:
     def silence_timeout_s(self) -> float:
         return self._silence_timeout_s
 
+    def set_silence_timeout_s(self, value: float) -> float:
+        """Update the Live voice connection silence timeout at runtime."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+            raise ValueError(f"silence_timeout_s must be positive, got {value!r}")
+        self._silence_timeout_s = float(value)
+        return self._silence_timeout_s
+
     @property
     def floor(self) -> VoiceFloor | None:
         return self._state.floor if self._state is not None else None

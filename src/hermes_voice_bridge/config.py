@@ -16,6 +16,7 @@ DEFAULT_SILENCE_TIMEOUT_S = 15.0
 DEFAULT_ROOM_INACTIVITY_TIMEOUT_S = 1800.0
 DEFAULT_INJECT_DEVELOPER_PERSONA = True
 DEFAULT_VOICE_CONTEXT_MAX_CHARS = 6000
+DEFAULT_ADMIN_TELEMETRY_STALE_S = 15.0
 
 
 def _parse_bool(raw: str, *, env_name: str) -> bool:
@@ -54,6 +55,8 @@ class BridgeConfig:
     room_inactivity_timeout_s: float = DEFAULT_ROOM_INACTIVITY_TIMEOUT_S
     inject_developer_persona: bool = DEFAULT_INJECT_DEVELOPER_PERSONA
     voice_context_max_chars: int = DEFAULT_VOICE_CONTEXT_MAX_CHARS
+    admin_token: str = field(default="", repr=False)
+    admin_telemetry_stale_s: float = DEFAULT_ADMIN_TELEMETRY_STALE_S
 
     def __post_init__(self) -> None:
         normalized_url = self.hermes_base_url.strip().rstrip("/")
@@ -82,6 +85,11 @@ class BridgeConfig:
             raise ValueError(
                 f"VOICE_CONTEXT_MAX_CHARS must be positive, got {self.voice_context_max_chars}"
             )
+        if self.admin_telemetry_stale_s <= 0:
+            raise ValueError(
+                f"ADMIN_TELEMETRY_STALE_S must be positive, got {self.admin_telemetry_stale_s}"
+            )
+        object.__setattr__(self, "admin_token", self.admin_token.strip())
 
     @property
     def hermes_ws_base_url(self) -> str:
@@ -124,5 +132,10 @@ class BridgeConfig:
             voice_context_max_chars=_parse_int(
                 source.get("VOICE_CONTEXT_MAX_CHARS", str(DEFAULT_VOICE_CONTEXT_MAX_CHARS)),
                 env_name="VOICE_CONTEXT_MAX_CHARS",
+            ),
+            admin_token=source.get("ADMIN_TOKEN", ""),
+            admin_telemetry_stale_s=_parse_float(
+                source.get("ADMIN_TELEMETRY_STALE_S", str(DEFAULT_ADMIN_TELEMETRY_STALE_S)),
+                env_name="ADMIN_TELEMETRY_STALE_S",
             ),
         )

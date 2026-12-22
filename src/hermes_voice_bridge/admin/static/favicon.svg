@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Airpost | Hermes Voice Bridge</title>
+  <g transform="translate(256 256) scale(1.175) translate(-239 -249)">
+    <g id="wing" fill="#7CBBFA">
+      <path d="M60 92 C113 150 190 151 296 168 C258 172 228 190 207 219 C97 216 27 163 60 92Z" />
+      <path d="M64 181 C97 216 142 230 203 226 Q187 251 184.5 282.5 C92 280 49 234 64 181Z" />
+      <path d="M93 269 C119 286 151 294 184.5 291 Q186 335 217.5 368.5 C131 347 96 310 93 269Z" />
+    </g>
+    <path id="bubble-contour" fill="#D49A18" stroke="#D49A18" stroke-width="22" stroke-linejoin="round" d="M402 356 L423 402 Q424 405 421 404 L370 384 C327 412 265 413 222 365 C181 318 183 253 223 209 C265 161 338 160 385 198 C432 237 438 309 402 356Z" />
+    <path id="speech" fill="#58E9CE" d="M402 356 L423 402 Q424 405 421 404 L370 384 C327 412 265 413 222 365 C181 318 183 253 223 209 C265 161 338 160 385 198 C432 237 438 309 402 356Z" />
+    <g id="microphone" fill="#0A2635">
+      <rect x="279" y="204" width="60" height="94" rx="30" />
+      <path d="M246 267V273 A63 63 0 0 0 372 273V267 M309 336V362 M282 362H336" stroke="#0A2635" fill="none" stroke-width="26" stroke-linecap="round" />
+    </g>
+  </g>
+</svg>

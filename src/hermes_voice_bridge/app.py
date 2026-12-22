@@ -12,6 +12,9 @@ from typing import Any
 
 from aiohttp import web
 
+from hermes_voice_bridge.admin.auth import AdminAuthManager
+from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
+from hermes_voice_bridge.admin.registry import DeviceRegistry
 from hermes_voice_bridge.config import BridgeConfig
 from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
 from hermes_voice_bridge.coordinator.rooms import RoomCoordinator
@@ -44,6 +47,9 @@ class BridgeServer:
         voice_engine: VoiceEngine | None = None,
         room_provider: RoomSessionProvider | None = None,
         resilience_policy: ResiliencePolicy | None = None,
+        device_registry: DeviceRegistry | None = None,
+        admin_auth: AdminAuthManager | None = None,
+        admin_diagnostics: AdminDiagnosticsService | None = None,
         delegation_settle_s: float = DEFAULT_DELEGATION_SETTLE_S,
         delegation_hold_max_s: float = DEFAULT_DELEGATION_HOLD_MAX_S,
         aside_settle_s: float | None = None,
@@ -59,17 +65,25 @@ class BridgeServer:
         self._resilience_policy: ResiliencePolicy = (
             resilience_policy or VoiceResiliencePolicy(config=config)
         )
+        self._device_registry = device_registry or DeviceRegistry(
+            stale_after_s=config.admin_telemetry_stale_s
+        )
         self._coordinator = VoiceCoordinator(
             config,
             self._hermes,
             self._voice_engine,
             room_provider=self._room_provider,
             resilience_policy=self._resilience_policy,
+            device_registry=self._device_registry,
             delegation_settle_s=delegation_settle_s,
             delegation_hold_max_s=delegation_hold_max_s,
             aside_settle_s=aside_settle_s,
         )
-        self._app = create_room_app(self._coordinator)
+        self._app = create_room_app(
+            self._coordinator,
+            admin_auth=admin_auth,
+            admin_diagnostics=admin_diagnostics,
+        )
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self.port: int = self._bind_port
@@ -85,6 +99,10 @@ class BridgeServer:
     @property
     def coordinator(self) -> VoiceCoordinator:
         return self._coordinator
+
+    @property
+    def device_registry(self) -> DeviceRegistry:
+        return self._device_registry
 
     @property
     def app(self) -> web.Application:
@@ -155,6 +173,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hermes-url", help="Override HERMES_BASE_URL")
     parser.add_argument("--token", help="Override HERMES_SESSION_TOKEN")
     parser.add_argument("--profile", help="Override HERMES_PROFILE")
+    parser.add_argument("--admin-token", help="Override ADMIN_TOKEN")
     parser.add_argument(
         "--log-level",
         default="INFO",
@@ -185,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
         updates["hermes_session_token"] = args.token
     if args.profile is not None:
         updates["hermes_profile"] = args.profile
+    if args.admin_token is not None:
+        updates["admin_token"] = args.admin_token
     if updates:
         config = replace(config, **updates)
 
