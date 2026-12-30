@@ -191,6 +191,8 @@
     drawerDirty: { room: false, volume: false, sensitivity: false, wakeWord: false },
     discoveredDrafts: new Map(),
     timeoutsDirty: { silence: false, inactivity: false },
+    personaDirty: false,
+    defaultDeveloperPersona: "",
     timeouts: {
       silence_timeout_s: 15,
       room_inactivity_timeout_s: 1800,
@@ -277,6 +279,14 @@
     hermesVoiceSaveBtn: document.getElementById("hermes-voice-save-btn"),
     hermesVoicePreviewBtn: document.getElementById("hermes-voice-preview-btn"),
     hermesVoicePreviewAudio: document.getElementById("hermes-voice-preview-audio"),
+
+    voicePersonaForm: document.getElementById("voice-persona-form"),
+    voicePersonaInput: document.getElementById("voice-persona-input"),
+    voicePersonaStatus: document.getElementById("voice-persona-status"),
+    voicePersonaChars: document.getElementById("voice-persona-chars"),
+    voicePersonaFeedback: document.getElementById("voice-persona-feedback"),
+    voicePersonaSaveBtn: document.getElementById("voice-persona-save-btn"),
+    voicePersonaResetBtn: document.getElementById("voice-persona-reset-btn"),
 
     drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
@@ -1220,6 +1230,11 @@
     }
   }
 
+  function updatePersonaCharCount() {
+    if (!els.voicePersonaInput || !els.voicePersonaChars) return;
+    els.voicePersonaChars.textContent = `${els.voicePersonaInput.value.length} / 4000`;
+  }
+
   function renderHermesSettings(hermes) {
     if (!hermes || !els.hermesUrlInput) return;
     if (typeof hermes.hermes_base_url === "string") {
@@ -1230,6 +1245,17 @@
     }
     if (typeof hermes.inject_developer_persona === "boolean") {
       els.hermesPersonaCheckbox.checked = hermes.inject_developer_persona;
+    }
+    if (typeof hermes.default_developer_persona === "string") {
+      state.defaultDeveloperPersona = hermes.default_developer_persona;
+    }
+    if (els.voicePersonaInput && typeof hermes.developer_persona === "string" && !state.personaDirty) {
+      els.voicePersonaInput.value = hermes.developer_persona;
+      updatePersonaCharCount();
+    }
+    if (els.voicePersonaStatus) {
+      const isCustom = Boolean(hermes.developer_persona_is_custom);
+      els.voicePersonaStatus.textContent = isCustom ? "Custom" : "Default (Alfred)";
     }
     if (els.hermesTokenStatus) {
       els.hermesTokenStatus.textContent = hermes.hermes_session_token_configured
@@ -2442,6 +2468,73 @@
       els.toggleHermesTokenVis.textContent = showing ? "Show" : "Hide";
       els.toggleHermesTokenVis.setAttribute("aria-pressed", showing ? "false" : "true");
       els.hermesTokenInput.focus();
+    });
+  }
+
+  if (els.voicePersonaInput) {
+    els.voicePersonaInput.addEventListener("input", () => {
+      state.personaDirty = true;
+      updatePersonaCharCount();
+    });
+  }
+
+  if (els.voicePersonaForm) {
+    els.voicePersonaForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideAlert(els.voicePersonaFeedback);
+      const text = els.voicePersonaInput ? els.voicePersonaInput.value.trim() : "";
+      els.voicePersonaSaveBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/settings/hermes?diagnostics=0", {
+          method: "POST",
+          body: JSON.stringify({ developer_persona: text }),
+        });
+        if (res.ok && res.body && res.body.hermes) {
+          state.personaDirty = false;
+          renderHermesSettings(res.body.hermes);
+          showAlert(
+            els.voicePersonaFeedback,
+            res.body.hermes.developer_persona_is_custom
+              ? "Saved custom voice instructions. They will apply on the next voice call."
+              : "Saved default Alfred voice instructions.",
+            "ok"
+          );
+        } else if (res.status !== 401) {
+          showAlert(
+            els.voicePersonaFeedback,
+            (res.body && res.body.message) || "Failed to save voice instructions.",
+            "fault"
+          );
+        }
+      } finally {
+        els.voicePersonaSaveBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.voicePersonaResetBtn) {
+    els.voicePersonaResetBtn.addEventListener("click", async () => {
+      hideAlert(els.voicePersonaFeedback);
+      els.voicePersonaResetBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/settings/hermes?diagnostics=0", {
+          method: "POST",
+          body: JSON.stringify({ developer_persona: "" }),
+        });
+        if (res.ok && res.body && res.body.hermes) {
+          state.personaDirty = false;
+          renderHermesSettings(res.body.hermes);
+          showAlert(els.voicePersonaFeedback, "Restored default Alfred voice instructions.", "ok");
+        } else if (res.status !== 401) {
+          showAlert(
+            els.voicePersonaFeedback,
+            (res.body && res.body.message) || "Failed to reset voice instructions.",
+            "fault"
+          );
+        }
+      } finally {
+        els.voicePersonaResetBtn.disabled = false;
+      }
     });
   }
 

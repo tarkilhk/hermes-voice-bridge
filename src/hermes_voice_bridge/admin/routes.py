@@ -666,12 +666,14 @@ def mount_admin_routes(
         profile_val = payload.get("hermes_profile")
         token_val = payload.get("hermes_session_token")
         persona_val = payload.get("inject_developer_persona")
+        persona_text_val = payload.get("developer_persona")
 
         if (
             url_val is None
             and profile_val is None
             and token_val is None
             and persona_val is None
+            and persona_text_val is None
         ):
             return _json_error(
                 400,
@@ -692,6 +694,12 @@ def mount_admin_routes(
                 "invalid_inject_developer_persona",
                 "inject_developer_persona must be a boolean.",
             )
+        if persona_text_val is not None and not isinstance(persona_text_val, str):
+            return _json_error(
+                400,
+                "invalid_developer_persona",
+                "developer_persona must be a string.",
+            )
 
         try:
             updated = await coordinator.update_hermes_settings(
@@ -699,6 +707,7 @@ def mount_admin_routes(
                 hermes_profile=profile_val,
                 hermes_session_token=token_val,
                 inject_developer_persona=persona_val,
+                developer_persona=persona_text_val,
             )
         except ValueError as exc:
             return _json_error(400, "invalid_hermes_settings", str(exc))

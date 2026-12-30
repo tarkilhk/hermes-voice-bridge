@@ -1,5 +1,5 @@
 name: Hermes Voice Bridge
-version: "0.4.4"
+version: "0.4.5"
 slug: hermes_voice_bridge
 description: >-
   Headless full-duplex voice bridge connecting Home Assistant Voice PE room

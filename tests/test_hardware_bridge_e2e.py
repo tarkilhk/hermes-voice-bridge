@@ -718,5 +718,71 @@ async def test_onboarding_identify_wake_test_and_custom_wake_word_library(tmp_pa
                     assert ov["devices"][0]["wake_word_id"] == "yo_ari"
 
 
+@pytest.mark.asyncio
+async def test_custom_alfred_voice_persona_live_edit_persistence_and_reset(
+    tmp_path: Path,
+) -> None:
+    """Verify default Alfred persona, live custom edit + restart persistence, and reset."""
+    state_path = tmp_path / "state.json"
+    admin_token = "persona-admin-token"
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    custom_prompt = "You are Alfred, master of the wine cellar and espresso bar, voice of Hermes."
+
+    async with FakeHermesServer() as hermes:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes.base_url,
+            hermes_session_token=hermes.token,
+            admin_token=admin_token,
+            bridge_state_path=str(state_path),
+        )
+        async with BridgeServer(cfg, port=0, voice_engine=_HardwareStubEngine()) as server:
+            async with aiohttp.ClientSession() as session:
+                # 1. Default prompt is Michael Caine's Alfred with household examples.
+                async with session.get(
+                    f"{server.base_url}/api/admin/settings/hermes", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    data = (await resp.json())["hermes"]
+                    assert data["developer_persona_is_custom"] is False
+                    assert "Alfred" in data["developer_persona"]
+                    assert "pantry inventory" in data["developer_persona"]
+                    assert "wine fridge" in data["developer_persona"]
+
+                # 2. Save custom voice instructions live.
+                async with session.post(
+                    f"{server.base_url}/api/admin/settings/hermes?diagnostics=0",
+                    headers=headers,
+                    json={"developer_persona": custom_prompt},
+                ) as resp:
+                    assert resp.status == 200
+                    updated = (await resp.json())["hermes"]
+                    assert updated["developer_persona_is_custom"] is True
+                    assert updated["developer_persona"] == custom_prompt
+
+        # 3. Restart bridge -> custom instructions persist cleanly.
+        async with BridgeServer(cfg, port=0, voice_engine=_HardwareStubEngine()) as server2:
+            assert server2.config.developer_persona == custom_prompt
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{server2.base_url}/api/admin/settings/hermes", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    persisted = (await resp.json())["hermes"]
+                    assert persisted["developer_persona_is_custom"] is True
+                    assert persisted["developer_persona"] == custom_prompt
+
+                # 4. Reset to default via empty string.
+                async with session.post(
+                    f"{server2.base_url}/api/admin/settings/hermes?diagnostics=0",
+                    headers=headers,
+                    json={"developer_persona": ""},
+                ) as resp:
+                    assert resp.status == 200
+                    reset = (await resp.json())["hermes"]
+                    assert reset["developer_persona_is_custom"] is False
+                    assert "Michael Caine" in reset["developer_persona"]
+
+
+
 
 

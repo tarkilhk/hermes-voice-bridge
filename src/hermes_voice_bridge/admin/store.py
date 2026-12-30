@@ -41,6 +41,7 @@ class PersistedHermesConfig:
     hermes_base_url: str | None = None
     hermes_profile: str | None = None
     inject_developer_persona: bool | None = None
+    developer_persona: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,11 +217,23 @@ class BridgeStateStore:
             )
             raw_persona = raw_hermes.get("inject_developer_persona")
             persona_val = raw_persona if isinstance(raw_persona, bool) else None
-            if url_val is not None or prof_val is not None or persona_val is not None:
+            raw_persona_text = raw_hermes.get("developer_persona")
+            persona_text_val = (
+                raw_persona_text.strip()
+                if isinstance(raw_persona_text, str) and raw_persona_text.strip()
+                else None
+            )
+            if (
+                url_val is not None
+                or prof_val is not None
+                or persona_val is not None
+                or persona_text_val is not None
+            ):
                 hermes_cfg = PersistedHermesConfig(
                     hermes_base_url=url_val,
                     hermes_profile=prof_val,
                     inject_developer_persona=persona_val,
+                    developer_persona=persona_text_val,
                 )
 
         return PersistedState(
@@ -261,10 +274,16 @@ class BridgeStateStore:
                 "room_inactivity_timeout_s": float(timeouts["room_inactivity_timeout_s"]),
             }
         if hermes is not None:
+            saved_persona = (
+                hermes.get("developer_persona")
+                if hermes.get("developer_persona_is_custom")
+                else None
+            )
             payload["hermes"] = {
                 "hermes_base_url": str(hermes.get("hermes_base_url") or ""),
                 "hermes_profile": hermes.get("hermes_profile") or None,
                 "inject_developer_persona": bool(hermes.get("inject_developer_persona", True)),
+                "developer_persona": saved_persona or None,
             }
 
         serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"

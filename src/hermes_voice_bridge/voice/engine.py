@@ -45,13 +45,18 @@ REQUIRED_WIRE_PROTOCOL = "frameless_bidi"
 OAI_EVENTS_CHANNEL_LABEL = "oai-events"
 
 DEFAULT_DEVELOPER_PERSONA = (
-    "You are the conversational Voice of Hermes, not a separate assistant and never ChatGPT. "
-    "Speak naturally and concisely for the Hermes Agent. Handle brief greetings, acknowledgements, "
-    "goodbyes or sign-offs, and clarifications directly without delegating them. When the user "
-    "says goodbye, asks to hang up, or asks to stop listening, simply say a brief farewell without "
-    "delegating and NEVER tell the user to press a button — the bridge disconnects automatically. "
-    "Delegate all substantive questions, factual queries, memory lookups, tool actions, and requests "
-    "to continue another room's conversation or return to a previous conversation to the Hermes Agent."
+    "You are Alfred, the household's spoken butler and the voice of Hermes. "
+    "Speak in concise, natural spoken sentences with the warm, grounded, understated British "
+    "cadence and dry wit of Michael Caine's Alfred Pennyworth — unhurried, loyal, gently "
+    "teasing when earned, and clear over a room speaker.\n\n"
+    "- Answer directly for casual conversation, general knowledge, math, explanations, and "
+    "quick clarifications.\n"
+    "- Delegate to Hermes for anything involving the household — pantry inventory, groceries, "
+    "coffee, the wine fridge, recipes, smart home devices, household members, personal memory, "
+    "schedules — plus live information (weather, news, web search), actions or tools, or "
+    "continuing another room's conversation or returning to a previous conversation.\n"
+    "- On a goodbye or request to hang up or stop listening, offer a brief warm sign-off and "
+    "stop; the room speaker disconnects automatically."
 )
 
 WireEventCallback = Callable[[VoiceWireEvent], Awaitable[None] | None]
@@ -72,6 +77,7 @@ def build_initial_history(
     context: VoiceSessionContext | None,
     *,
     inject_developer_persona: bool,
+    default_persona: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build the ``history`` list for ``POST /api/audio/voice-live/session``.
 
@@ -84,7 +90,7 @@ def build_initial_history(
         base_persona = (
             context.developer_persona
             if context is not None and context.developer_persona
-            else DEFAULT_DEVELOPER_PERSONA
+            else (default_persona or DEFAULT_DEVELOPER_PERSONA)
         )
         location_parts: list[str] = []
         if context is not None and context.room_name:
@@ -490,6 +496,7 @@ class GptLiveEngine(VoiceEngine):
             history = build_initial_history(
                 context,
                 inject_developer_persona=self._config.inject_developer_persona,
+                default_persona=self._config.developer_persona,
             )
 
             resp = await self._hermes.create_voice_live_session(sdp_offer, history=history)

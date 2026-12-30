@@ -76,6 +76,8 @@ class BridgeServer:
                 config_updates["inject_developer_persona"] = (
                     persisted.hermes.inject_developer_persona
                 )
+            if persisted.hermes.developer_persona is not None:
+                config_updates["developer_persona"] = persisted.hermes.developer_persona
         if persisted_token:
             config_updates["hermes_session_token"] = persisted_token
         if config_updates:

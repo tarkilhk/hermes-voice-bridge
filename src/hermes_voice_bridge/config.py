@@ -17,6 +17,7 @@ DEFAULT_SILENCE_TIMEOUT_S = 15.0
 DEFAULT_ROOM_INACTIVITY_TIMEOUT_S = 1800.0
 DEFAULT_INJECT_DEVELOPER_PERSONA = True
 DEFAULT_VOICE_CONTEXT_MAX_CHARS = 6000
+MAX_DEVELOPER_PERSONA_CHARS = 4000
 DEFAULT_ADMIN_TELEMETRY_STALE_S = 15.0
 
 
@@ -55,6 +56,7 @@ class BridgeConfig:
     silence_timeout_s: float = DEFAULT_SILENCE_TIMEOUT_S
     room_inactivity_timeout_s: float = DEFAULT_ROOM_INACTIVITY_TIMEOUT_S
     inject_developer_persona: bool = DEFAULT_INJECT_DEVELOPER_PERSONA
+    developer_persona: str | None = None
     voice_context_max_chars: int = DEFAULT_VOICE_CONTEXT_MAX_CHARS
     admin_token: str = field(default="", repr=False)
     admin_telemetry_stale_s: float = DEFAULT_ADMIN_TELEMETRY_STALE_S
@@ -72,6 +74,13 @@ class BridgeConfig:
 
         profile = self.hermes_profile.strip() if self.hermes_profile else None
         object.__setattr__(self, "hermes_profile", profile or None)
+
+        persona = self.developer_persona.strip() if isinstance(self.developer_persona, str) else None
+        if persona and len(persona) > MAX_DEVELOPER_PERSONA_CHARS:
+            raise ValueError(
+                f"developer_persona must be at most {MAX_DEVELOPER_PERSONA_CHARS} characters"
+            )
+        object.__setattr__(self, "developer_persona", persona or None)
 
         if not (1 <= self.bridge_port <= 65535):
             raise ValueError(f"BRIDGE_PORT must be between 1 and 65535, got {self.bridge_port}")

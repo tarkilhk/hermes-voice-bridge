@@ -49,6 +49,7 @@ from hermes_voice_bridge.voice.speaker_id import (
     SpeakerMatchResult,
 )
 from hermes_voice_bridge.voice.engine import (
+    DEFAULT_DEVELOPER_PERSONA,
     LiveVoiceConnection,
     VoiceEngine,
     VoiceSessionContext,
@@ -758,6 +759,9 @@ class VoiceCoordinator:
             "hermes_base_url": self._config.hermes_base_url,
             "hermes_profile": self._config.hermes_profile or "",
             "inject_developer_persona": bool(self._config.inject_developer_persona),
+            "developer_persona": self._config.developer_persona or DEFAULT_DEVELOPER_PERSONA,
+            "developer_persona_is_custom": bool(self._config.developer_persona),
+            "default_developer_persona": DEFAULT_DEVELOPER_PERSONA,
             "hermes_session_token_configured": bool(self._config.hermes_session_token),
         }
 
@@ -768,6 +772,7 @@ class VoiceCoordinator:
         hermes_profile: str | None = None,
         hermes_session_token: str | None = None,
         inject_developer_persona: bool | None = None,
+        developer_persona: str | None = None,
     ) -> dict[str, Any]:
         """Update Hermes connection settings live and persist them cleanly."""
         updates: dict[str, Any] = {}
@@ -779,6 +784,14 @@ class VoiceCoordinator:
             updates["hermes_session_token"] = hermes_session_token.strip()
         if inject_developer_persona is not None:
             updates["inject_developer_persona"] = bool(inject_developer_persona)
+        if developer_persona is not None:
+            cleaned_persona = developer_persona.strip()
+            # Blank or identical to built-in default resets to default so future default
+            # improvements apply cleanly unless explicitly customized.
+            if not cleaned_persona or cleaned_persona == DEFAULT_DEVELOPER_PERSONA.strip():
+                updates["developer_persona"] = None
+            else:
+                updates["developer_persona"] = cleaned_persona
 
         new_config = replace(self._config, **updates) if updates else self._config
         self._config = new_config
@@ -1623,6 +1636,7 @@ class VoiceCoordinator:
                 room_name=call.room_id,
                 device_id=call.device_id,
                 history=list(session_handle.voice_history),
+                developer_persona=self._config.developer_persona,
             )
             voice_conn = await self._voice_engine.connect(voice_context)
 
