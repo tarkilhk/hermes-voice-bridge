@@ -740,6 +740,9 @@ class VoiceCoordinator:
                 if float(room_inactivity_timeout_s) <= 0:
                     raise ValueError("room_inactivity_timeout_s must be positive")
         updated = self.get_timeout_settings()
+        persist = getattr(self._device_registry, "persist_state", None)
+        if callable(persist):
+            persist(timeouts=updated)
         await self._device_registry.notify_event("settings_updated", {"timeouts": updated})
         return updated
 

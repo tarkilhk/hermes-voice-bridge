@@ -53,14 +53,20 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:12}"
           TAGS="${IMAGE}:sha-${SHORT_SHA}"
           VERSION="sha-${SHORT_SHA}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAGS="${IMAGE}:latest,${TAGS}"
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             SEMVER="${GITHUB_REF#refs/tags/v}"
-            TAGS="${IMAGE}:${SEMVER},${TAGS}"
+            TAGS="${IMAGE}:${SEMVER},${IMAGE}:latest,${TAGS}"
             VERSION="${SEMVER}"
           fi
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU for multi-arch builds
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -76,6 +82,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: |

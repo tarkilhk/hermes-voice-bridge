@@ -58,6 +58,7 @@ class BridgeConfig:
     voice_context_max_chars: int = DEFAULT_VOICE_CONTEXT_MAX_CHARS
     admin_token: str = field(default="", repr=False)
     admin_telemetry_stale_s: float = DEFAULT_ADMIN_TELEMETRY_STALE_S
+    bridge_state_path: str | None = None
 
     def __post_init__(self) -> None:
         normalized_url = self.hermes_base_url.strip().rstrip("/")
@@ -91,6 +92,8 @@ class BridgeConfig:
                 f"ADMIN_TELEMETRY_STALE_S must be positive, got {self.admin_telemetry_stale_s}"
             )
         object.__setattr__(self, "admin_token", self.admin_token.strip())
+        state_path = self.bridge_state_path.strip() if self.bridge_state_path else None
+        object.__setattr__(self, "bridge_state_path", state_path or None)
 
     @property
     def hermes_ws_base_url(self) -> str:
@@ -139,4 +142,5 @@ class BridgeConfig:
                 source.get("ADMIN_TELEMETRY_STALE_S", str(DEFAULT_ADMIN_TELEMETRY_STALE_S)),
                 env_name="ADMIN_TELEMETRY_STALE_S",
             ),
+            bridge_state_path=source.get("BRIDGE_STATE_PATH") or None,
         )

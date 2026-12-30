@@ -1,0 +1,8 @@
+substitutions:
+  device_name: "hermes-vpe-office"
+  friendly_name: "Office Voice PE"
+  hermes_bridge_url: !secret hermes_bridge_url
+  api_encryption_key: !secret office_api_encryption_key
+
+packages:
+  hermes_vpe: !include voice-pe-base.yaml

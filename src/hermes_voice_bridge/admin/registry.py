@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from hermes_voice_bridge.admin.store import BridgeStateStore, PersistedDevice
 from hermes_voice_bridge.coordinator.session import RoomTransportSink
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ class DeviceRecord:
     bridge_sending_to_cloud: bool = False
     volume: int = DEFAULT_DEVICE_VOLUME
     wake_sensitivity: float = DEFAULT_WAKE_SENSITIVITY
+    muted: bool = False
     last_report_at: float | None = None
     last_cloud_audio_at: float | None = None
     last_test_audio_at: float | None = None
@@ -123,6 +125,7 @@ class DeviceRecord:
             "cloud_mic_label": CLOUD_MIC_LABELS[cloud_state],
             "volume": self.volume,
             "wake_sensitivity": round(self.wake_sensitivity, 2),
+            "muted": self.muted,
             "report_age_s": report_age_s,
             "stale_after_s": stale_after_s,
             "telemetry_stale": cloud_state == "unknown",
@@ -137,13 +140,59 @@ class DeviceRegistry:
         *,
         stale_after_s: float = DEFAULT_TELEMETRY_STALE_S,
         clock: Callable[[], float] = time.monotonic,
+        state_store: BridgeStateStore | None = None,
     ) -> None:
         if stale_after_s <= 0:
             raise ValueError(f"stale_after_s must be positive, got {stale_after_s}")
         self._stale_after_s = float(stale_after_s)
         self._clock = clock
+        self._state_store = state_store
+        self._timeouts_provider: Callable[[], dict[str, float]] | None = None
         self._devices: dict[str, DeviceRecord] = {}
         self._listeners: list[AdminEventListener] = []
+
+    def bind_timeouts_provider(self, provider: Callable[[], dict[str, float]]) -> None:
+        """Bind a callback supplying current timeout settings for state persistence."""
+        self._timeouts_provider = provider
+
+    def hydrate_devices(self, persisted_devices: dict[str, PersistedDevice]) -> None:
+        """Load persisted paired speakers into the registry in offline state on startup."""
+        for dev_id, item in persisted_devices.items():
+            if not item.paired or dev_id in self._devices:
+                continue
+            self._devices[dev_id] = DeviceRecord(
+                device_id=item.device_id,
+                display_name=item.display_name,
+                room_id=item.room_id,
+                paired=True,
+                connected=False,
+                state="offline",
+                capture_mode="idle",
+                bridge_sending_to_cloud=False,
+                volume=item.volume,
+                wake_sensitivity=item.wake_sensitivity,
+                last_report_at=None,
+                sink=None,
+            )
+
+    def persist_state(self, *, timeouts: dict[str, float] | None = None) -> bool:
+        """Persist paired devices and current timeouts if a ``state_store`` is configured."""
+        if self._state_store is None:
+            return False
+        effective_timeouts = timeouts
+        if effective_timeouts is None and self._timeouts_provider is not None:
+            effective_timeouts = self._timeouts_provider()
+        devices_payload = {
+            dev_id: {
+                "display_name": rec.display_name,
+                "room_id": rec.room_id,
+                "paired": rec.paired,
+                "volume": rec.volume,
+                "wake_sensitivity": rec.wake_sensitivity,
+            }
+            for dev_id, rec in self._devices.items()
+        }
+        return self._state_store.save(devices=devices_payload, timeouts=effective_timeouts)
 
     @property
     def stale_after_s(self) -> float:
@@ -274,6 +323,20 @@ class DeviceRegistry:
                     delivered = await self._send_device_command(record, cmd_name, cmd_params)
                     if not delivered:
                         record.pending_sync_commands[cmd_name] = cmd_params
+            elif record.paired:
+                # Sync persisted room/volume/sensitivity to a reconnecting paired hardware speaker.
+                if record.room_id:
+                    await self._send_device_command(
+                        record,
+                        "assign_room",
+                        {"room_id": record.room_id, "previous_room_id": record.room_id},
+                    )
+                await self._send_device_command(record, "set_volume", {"volume": record.volume})
+                await self._send_device_command(
+                    record,
+                    "set_wake_sensitivity",
+                    {"wake_sensitivity": round(record.wake_sensitivity, 2)},
+                )
 
         await self._notify("device_updated", record)
         return record
@@ -383,6 +446,7 @@ class DeviceRegistry:
         capture_mode: str | None = None,
         volume: int | None = None,
         wake_sensitivity: float | None = None,
+        muted: bool | None = None,
         missing_report: bool = False,
     ) -> DeviceRecord | None:
         """Apply an inbound telemetry frame reported by a speaker.
@@ -425,6 +489,10 @@ class DeviceRegistry:
             and 0.0 <= float(wake_sensitivity) <= 1.0
         ):
             record.wake_sensitivity = round(float(wake_sensitivity), 2)
+        if isinstance(muted, bool):
+            record.muted = muted
+            if muted and not record.bridge_sending_to_cloud:
+                record.capture_mode = "idle"
 
         await self._notify("device_updated", record)
         return record
@@ -512,6 +580,7 @@ class DeviceRegistry:
                 "display_name": record.display_name,
             },
         )
+        self.persist_state()
         await self._notify("device_updated", record)
         return record, delivered
 
@@ -535,6 +604,7 @@ class DeviceRegistry:
             record.pending_sync_commands.pop("assign_room", None)
         else:
             record.pending_sync_commands["assign_room"] = params
+        self.persist_state()
         await self._notify("device_updated", record)
         return record, old_room_id, delivered
 
@@ -551,6 +621,7 @@ class DeviceRegistry:
             record.pending_sync_commands.pop("set_volume", None)
         else:
             record.pending_sync_commands["set_volume"] = params
+        self.persist_state()
         await self._notify("device_updated", record)
         return record, delivered
 
@@ -588,6 +659,7 @@ class DeviceRegistry:
             record.pending_sync_commands.pop("set_wake_sensitivity", None)
         else:
             record.pending_sync_commands["set_wake_sensitivity"] = params
+        self.persist_state()
         await self._notify("device_updated", record)
         return record, delivered
 

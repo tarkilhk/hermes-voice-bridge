@@ -27,3 +27,7 @@ htmlcov/
 *.wav
 *.pcm
 *.raw
+
+# ESPHome local secrets and build cache
+firmware/**/secrets.yaml
+firmware/**/.esphome/

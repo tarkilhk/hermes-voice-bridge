@@ -15,6 +15,7 @@ from aiohttp import web
 from hermes_voice_bridge.admin.auth import AdminAuthManager
 from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
 from hermes_voice_bridge.admin.registry import DeviceRegistry
+from hermes_voice_bridge.admin.store import BridgeStateStore
 from hermes_voice_bridge.config import BridgeConfig
 from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
 from hermes_voice_bridge.coordinator.rooms import RoomCoordinator
@@ -65,9 +66,26 @@ class BridgeServer:
         self._resilience_policy: ResiliencePolicy = (
             resilience_policy or VoiceResiliencePolicy(config=config)
         )
-        self._device_registry = device_registry or DeviceRegistry(
-            stale_after_s=config.admin_telemetry_stale_s
+        self._state_store = (
+            BridgeStateStore(config.bridge_state_path) if config.bridge_state_path else None
         )
+        persisted = self._state_store.load() if self._state_store is not None else None
+        if persisted is not None:
+            if persisted.silence_timeout_s is not None:
+                setter = getattr(self._resilience_policy, "set_silence_timeout_s", None)
+                if callable(setter):
+                    setter(persisted.silence_timeout_s)
+            if persisted.room_inactivity_timeout_s is not None:
+                setter = getattr(self._room_provider, "set_inactivity_timeout_s", None)
+                if callable(setter):
+                    setter(persisted.room_inactivity_timeout_s)
+
+        self._device_registry = device_registry or DeviceRegistry(
+            stale_after_s=config.admin_telemetry_stale_s,
+            state_store=self._state_store,
+        )
+        if persisted is not None and persisted.devices:
+            self._device_registry.hydrate_devices(persisted.devices)
         self._coordinator = VoiceCoordinator(
             config,
             self._hermes,
@@ -79,6 +97,7 @@ class BridgeServer:
             delegation_hold_max_s=delegation_hold_max_s,
             aside_settle_s=aside_settle_s,
         )
+        self._device_registry.bind_timeouts_provider(self._coordinator.get_timeout_settings)
         self._app = create_room_app(
             self._coordinator,
             admin_auth=admin_auth,

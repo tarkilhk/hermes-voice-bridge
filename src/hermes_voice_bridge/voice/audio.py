@@ -20,6 +20,8 @@ from aiortc.mediastreams import MediaStreamError
 AUDIO_SAMPLE_RATE = 24000
 AUDIO_CHANNELS = 1
 AUDIO_SAMPLE_WIDTH = 2  # 16-bit signed little-endian PCM
+MIN_SUPPORTED_SAMPLE_RATE = 8000
+MAX_SUPPORTED_SAMPLE_RATE = 48000
 FRAME_DURATION_MS = 20
 SAMPLES_PER_FRAME = (AUDIO_SAMPLE_RATE * FRAME_DURATION_MS) // 1000  # 480
 BYTES_PER_FRAME = SAMPLES_PER_FRAME * AUDIO_CHANNELS * AUDIO_SAMPLE_WIDTH  # 960
@@ -151,6 +153,86 @@ class PcmOutputResampler:
             return b""
         chunks: list[bytes] = []
         for out_frame in resampled_frames:
+            arr = np.asarray(out_frame.to_ndarray(), dtype="<i2")
+            chunks.append(arr.tobytes())
+        return b"".join(chunks)
+
+
+class PcmStreamResampler:
+    """Stateful mono PCM16 stream resampler (e.g. 16 kHz XMOS mic <-> 24 kHz <-> 48 kHz DAC).
+
+    Zero-copy pass-through when ``in_rate == out_rate``. Keeps no permanent recordings and
+    maintains only the minimal libswresample filter state + 1-byte odd-frame remainder.
+    """
+
+    def __init__(self, in_rate: int, out_rate: int) -> None:
+        if not (MIN_SUPPORTED_SAMPLE_RATE <= in_rate <= MAX_SUPPORTED_SAMPLE_RATE):
+            raise ValueError(
+                f"in_rate must be between {MIN_SUPPORTED_SAMPLE_RATE} and "
+                f"{MAX_SUPPORTED_SAMPLE_RATE}, got {in_rate}"
+            )
+        if not (MIN_SUPPORTED_SAMPLE_RATE <= out_rate <= MAX_SUPPORTED_SAMPLE_RATE):
+            raise ValueError(
+                f"out_rate must be between {MIN_SUPPORTED_SAMPLE_RATE} and "
+                f"{MAX_SUPPORTED_SAMPLE_RATE}, got {out_rate}"
+            )
+        self._in_rate = int(in_rate)
+        self._out_rate = int(out_rate)
+        self._remainder = bytearray()
+        self._pts = 0
+        self._time_base = Fraction(1, self._in_rate)
+        self._resampler: av.AudioResampler | None = (
+            None
+            if self._in_rate == self._out_rate
+            else av.AudioResampler(format="s16", layout="mono", rate=self._out_rate)
+        )
+
+    @property
+    def in_rate(self) -> int:
+        return self._in_rate
+
+    @property
+    def out_rate(self) -> int:
+        return self._out_rate
+
+    def reset(self) -> None:
+        """Reset filter state and discard any unaligned trailing byte."""
+        self._remainder.clear()
+        self._pts = 0
+        if self._in_rate != self._out_rate:
+            self._resampler = av.AudioResampler(format="s16", layout="mono", rate=self._out_rate)
+
+    def resample(self, pcm_bytes: bytes) -> bytes:
+        """Resample raw mono signed 16-bit little-endian PCM bytes."""
+        if not pcm_bytes:
+            return b""
+        if self._resampler is None:
+            return pcm_bytes
+
+        if self._remainder:
+            data = bytes(self._remainder) + pcm_bytes
+            self._remainder.clear()
+        else:
+            data = pcm_bytes
+
+        if len(data) % AUDIO_SAMPLE_WIDTH != 0:
+            self._remainder.append(data[-1])
+            data = data[:-1]
+        if not data:
+            return b""
+
+        samples = np.frombuffer(data, dtype="<i2").reshape(1, -1)
+        frame = av.AudioFrame.from_ndarray(samples, format="s16", layout="mono")
+        frame.sample_rate = self._in_rate
+        frame.pts = self._pts
+        frame.time_base = self._time_base
+        self._pts += samples.shape[1]
+
+        out_frames = self._resampler.resample(frame)
+        if not out_frames:
+            return b""
+        chunks: list[bytes] = []
+        for out_frame in out_frames:
             arr = np.asarray(out_frame.to_ndarray(), dtype="<i2")
             chunks.append(arr.tobytes())
         return b"".join(chunks)

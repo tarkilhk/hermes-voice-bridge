@@ -13,6 +13,12 @@ from hermes_voice_bridge.admin.auth import AdminAuthManager
 from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
 from hermes_voice_bridge.admin.routes import mount_admin_routes
 from hermes_voice_bridge.coordinator.session import VoiceCoordinator
+from hermes_voice_bridge.voice.audio import (
+    AUDIO_SAMPLE_RATE,
+    MAX_SUPPORTED_SAMPLE_RATE,
+    MIN_SUPPORTED_SAMPLE_RATE,
+    PcmStreamResampler,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,11 +26,35 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 COORDINATOR_APP_KEY: web.AppKey[VoiceCoordinator] = web.AppKey("coordinator", VoiceCoordinator)
 
 
+def _parse_sample_rate_param(request: web.Request, name: str) -> int:
+    raw = request.query.get(name)
+    if raw is None or not raw.strip():
+        return AUDIO_SAMPLE_RATE
+    try:
+        rate = int(raw.strip())
+    except ValueError:
+        raise web.HTTPBadRequest(text=f"Invalid {name}: must be an integer") from None
+    if not (MIN_SUPPORTED_SAMPLE_RATE <= rate <= MAX_SUPPORTED_SAMPLE_RATE):
+        raise web.HTTPBadRequest(
+            text=(
+                f"Invalid {name}: must be between {MIN_SUPPORTED_SAMPLE_RATE} "
+                f"and {MAX_SUPPORTED_SAMPLE_RATE}"
+            )
+        )
+    return rate
+
+
 class WebSocketRoomSink:
     """``RoomTransportSink`` implementation wrapping an ``aiohttp.web.WebSocketResponse``."""
 
-    def __init__(self, ws: web.WebSocketResponse) -> None:
+    def __init__(
+        self,
+        ws: web.WebSocketResponse,
+        *,
+        out_sample_rate: int = AUDIO_SAMPLE_RATE,
+    ) -> None:
         self._ws = ws
+        self._out_resampler = PcmStreamResampler(AUDIO_SAMPLE_RATE, out_sample_rate)
 
     @property
     def is_closed(self) -> bool:
@@ -33,12 +63,17 @@ class WebSocketRoomSink:
     async def send_json(self, payload: dict[str, Any]) -> None:
         if self._ws.closed:
             return
+        if payload.get("type") == "playback_flush":
+            self._out_resampler.reset()
         await self._ws.send_str(json.dumps(payload, ensure_ascii=False))
 
     async def send_audio(self, pcm_bytes: bytes) -> None:
         if self._ws.closed or not pcm_bytes:
             return
-        await self._ws.send_bytes(pcm_bytes)
+        out_bytes = self._out_resampler.resample(pcm_bytes)
+        if not out_bytes:
+            return
+        await self._ws.send_bytes(out_bytes)
 
 
 def create_room_app(
@@ -101,9 +136,13 @@ def create_room_app(
             "no",
         )
 
+        in_rate = _parse_sample_rate_param(request, "in_rate")
+        out_rate = _parse_sample_rate_param(request, "out_rate")
+        in_resampler = PcmStreamResampler(in_rate, AUDIO_SAMPLE_RATE)
+
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
-        sink = WebSocketRoomSink(ws)
+        sink = WebSocketRoomSink(ws, out_sample_rate=out_rate)
 
         await coordinator.attach_room(
             room_id,
@@ -118,7 +157,9 @@ def create_room_app(
             async for msg in ws:
                 current_room_id = _effective_room_id(effective_device_id, room_id) or room_id
                 if msg.type == WSMsgType.BINARY:
-                    coordinator.push_room_audio(current_room_id, msg.data, sink=sink)
+                    pcm_24k = in_resampler.resample(msg.data)
+                    if pcm_24k:
+                        coordinator.push_room_audio(current_room_id, pcm_24k, sink=sink)
                 elif msg.type == WSMsgType.TEXT:
                     await _handle_control_frame(
                         coordinator,
@@ -165,9 +206,13 @@ def create_room_app(
             "no",
         )
 
+        in_rate = _parse_sample_rate_param(request, "in_rate")
+        out_rate = _parse_sample_rate_param(request, "out_rate")
+        in_resampler = PcmStreamResampler(in_rate, AUDIO_SAMPLE_RATE)
+
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
-        sink = WebSocketRoomSink(ws)
+        sink = WebSocketRoomSink(ws, out_sample_rate=out_rate)
 
         await coordinator.attach_device(
             device_id,
@@ -185,7 +230,9 @@ def create_room_app(
                 current_room_id = _effective_room_id(device_id, initial_room)
                 if msg.type == WSMsgType.BINARY:
                     if is_paired and current_room_id:
-                        coordinator.push_room_audio(current_room_id, msg.data, sink=sink)
+                        pcm_24k = in_resampler.resample(msg.data)
+                        if pcm_24k:
+                            coordinator.push_room_audio(current_room_id, pcm_24k, sink=sink)
                 elif msg.type == WSMsgType.TEXT:
                     await _handle_control_frame(
                         coordinator,
@@ -282,12 +329,14 @@ async def _handle_control_frame(
         if room_id:
             await coordinator.handle_playback_done(room_id, sink=sink)
     elif frame_type == "device_telemetry":
+        muted_raw = payload.get("muted")
         await coordinator.device_registry.record_device_telemetry(
             registered_device_id,
             state=payload.get("state"),
             capture_mode=payload.get("capture_mode"),
             volume=payload.get("volume"),
             wake_sensitivity=payload.get("wake_sensitivity"),
+            muted=muted_raw if isinstance(muted_raw, bool) else None,
             missing_report=bool(payload.get("missing_report", False)),
         )
     elif frame_type == "heartbeat":

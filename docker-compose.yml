@@ -16,11 +16,17 @@ services:
       VOICE_CONTEXT_MAX_CHARS: "${VOICE_CONTEXT_MAX_CHARS:-6000}"
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
       ADMIN_TELEMETRY_STALE_S: "${ADMIN_TELEMETRY_STALE_S:-15}"
+      BRIDGE_STATE_PATH: "${BRIDGE_STATE_PATH:-/data/state.json}"
     ports:
       - "${BRIDGE_PORT:-8765}:${BRIDGE_PORT:-8765}"
+    volumes:
+      - bridge_data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     read_only: true
     tmpfs:
       - /tmp
     restart: unless-stopped
+
+volumes:
+  bridge_data:
