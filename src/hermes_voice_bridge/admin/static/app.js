@@ -5,6 +5,9 @@
 
   const THEME_STORAGE_KEY = "hvb_admin_theme";
   const DEFAULT_STALE_AFTER_S = 15;
+  const BASE_PATH = (
+    document.querySelector('meta[name="hvb-base-path"]')?.getAttribute("content") || ""
+  ).replace(/\/+$/, "");
 
   // Exact static state icons matching DESIGN.md + docs/ui/identity.svg
   const STATE_META = {
@@ -358,7 +361,7 @@
 
   async function apiFetch(path, options = {}) {
     try {
-      const resp = await fetch(path, {
+      const resp = await fetch(`${BASE_PATH}${path}`, {
         credentials: "same-origin",
         headers: {
           "Content-Type": "application/json",
@@ -927,7 +930,7 @@
     if (!state.authenticated) return;
     setFeedState("connecting");
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws/admin`);
+    const ws = new WebSocket(`${proto}//${location.host}${BASE_PATH}/ws/admin`);
     state.ws = ws;
 
     ws.addEventListener("open", () => {

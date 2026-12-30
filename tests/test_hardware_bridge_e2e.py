@@ -410,3 +410,80 @@ def test_haos_addon_options_translation(tmp_path: Path) -> None:
     assert cfg.silence_timeout_s == 20.0
     assert cfg.room_inactivity_timeout_s == 2400.0
 
+
+@pytest.mark.asyncio
+async def test_admin_ui_ha_ingress_path_rewriting_and_origin_guard() -> None:
+    from aiohttp.test_utils import make_mocked_request
+
+    from hermes_voice_bridge.admin.auth import AdminAuthManager
+
+    async with FakeHermesServer(token="test-token") as hermes:
+        config = BridgeConfig(
+            hermes_base_url=hermes.base_url,
+            hermes_session_token="test-token",
+            bridge_host="127.0.0.1",
+            admin_token="admin-secret-123",
+        )
+        async with BridgeServer(config, port=0, voice_engine=_HardwareStubEngine()) as server:
+            async with aiohttp.ClientSession() as session:
+                ingress_prefix = "/api/hassio_ingress/abc123_XYZ"
+                async with session.get(
+                    f"{server.base_url}/admin",
+                    headers={"X-Ingress-Path": ingress_prefix},
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.text()
+                    assert f'<meta name="hvb-base-path" content="{ingress_prefix}" />' in body
+                    assert f'"{ingress_prefix}/admin/static/app.js"' in body
+                    assert f'"{ingress_prefix}/admin/static/styles.css"' in body
+                    assert f'"{ingress_prefix}/api/admin/auth/login"' in body
+
+                # Malicious / traversal X-Ingress-Path is ignored cleanly.
+                async with session.get(
+                    f"{server.base_url}/admin",
+                    headers={"X-Ingress-Path": "/api/../evil\"<script>"},
+                ) as bad_resp:
+                    assert bad_resp.status == 200
+                    body = await bad_resp.text()
+                    assert "hvb-base-path" not in body
+                    assert '"/admin/static/app.js"' in body
+
+    class _FakeTransport:
+        def __init__(self, ip: str) -> None:
+            self._ip = ip
+
+        def get_extra_info(self, name: str, default: Any = None) -> Any:
+            if name == "peername":
+                return (self._ip, 12345)
+            return default
+
+    auth = AdminAuthManager("admin-secret-123")
+    # HA Supervisor Ingress proxy IP (172.30.32.2) with matching X-Forwarded-Host is allowed.
+    ingress_req = make_mocked_request(
+        "POST",
+        "/api/admin/devices/d1/volume",
+        headers={
+            "Host": "172.30.32.1:8765",
+            "Origin": "https://homeassistant.hollinger.asia",
+            "X-Ingress-Path": "/api/hassio_ingress/tok",
+            "X-Forwarded-Host": "homeassistant.hollinger.asia",
+        },
+        transport=_FakeTransport("172.30.32.2"),  # type: ignore[arg-type]
+    )
+    assert auth.verify_origin(ingress_req) is True
+
+    # Non-Supervisor client spoofing X-Ingress-Path is rejected.
+    spoof_req = make_mocked_request(
+        "POST",
+        "/api/admin/devices/d1/volume",
+        headers={
+            "Host": "10.203.203.10:8765",
+            "Origin": "https://evil.example",
+            "X-Ingress-Path": "/api/hassio_ingress/tok",
+            "X-Forwarded-Host": "evil.example",
+        },
+        transport=_FakeTransport("10.203.203.99"),  # type: ignore[arg-type]
+    )
+    assert auth.verify_origin(spoof_req) is False
+
+

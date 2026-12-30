@@ -1,5 +1,5 @@
 name: Hermes Voice Bridge
-version: "0.2.1"
+version: "0.2.2"
 slug: hermes_voice_bridge
 description: >-
   Headless full-duplex voice bridge connecting Home Assistant Voice PE room
@@ -12,7 +12,11 @@ arch:
 init: false
 startup: services
 boot: auto
-webui: "http://[HOST]:[PORT:8765]/admin"
+ingress: true
+ingress_port: 8765
+ingress_entry: /admin
+panel_icon: mdi:microphone-message
+panel_title: Hermes Voice
 ports:
   8765/tcp: 8765
 ports_description:

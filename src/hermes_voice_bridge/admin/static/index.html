@@ -45,12 +45,23 @@
             <p class="detail-text">Enter your admin token to manage rooms, speakers, and bridge status.</p>
           </div>
 
-          <form id="login-form" method="post" class="stack-md" novalidate>
+          <form id="login-form" method="post" action="/api/admin/auth/login" class="stack-md" novalidate>
+            <input
+              type="text"
+              name="username"
+              autocomplete="username"
+              value="admin"
+              readonly
+              tabindex="-1"
+              aria-hidden="true"
+              class="sr-only"
+            />
             <div class="field-group">
               <label for="admin-token-input" class="field-label">Admin token</label>
               <div class="token-field">
                 <input
                   id="admin-token-input"
+                  name="password"
                   type="password"
                   autocomplete="current-password"
                   required

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from hermes_voice_bridge.coordinator.session import VoiceCoordinator
 logger = logging.getLogger(__name__)
 
 ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_SAFE_INGRESS_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]+$")
 ADMIN_AUTH_APP_KEY: web.AppKey[AdminAuthManager] = web.AppKey("admin_auth", AdminAuthManager)
 ADMIN_DIAGNOSTICS_APP_KEY: web.AppKey[AdminDiagnosticsService] = web.AppKey(
     "admin_diagnostics", AdminDiagnosticsService
@@ -67,10 +70,26 @@ def mount_admin_routes(
     app[ADMIN_DIAGNOSTICS_APP_KEY] = diag_svc
     registry = coordinator.device_registry
 
-    async def handle_admin_index(_: web.Request) -> web.StreamResponse:
+    async def handle_admin_index(request: web.Request) -> web.StreamResponse:
         index_path = static_dir / "index.html"
         if not index_path.is_file():
             raise web.HTTPNotFound(text="Admin UI not found")
+        raw_ingress = request.headers.get("X-Ingress-Path", "").strip().rstrip("/")
+        if (
+            raw_ingress
+            and ".." not in raw_ingress
+            and _SAFE_INGRESS_PATH_RE.fullmatch(raw_ingress)
+        ):
+            safe_prefix = html.escape(raw_ingress, quote=True)
+            body = index_path.read_text(encoding="utf-8")
+            body = body.replace(
+                "</head>",
+                f'  <meta name="hvb-base-path" content="{safe_prefix}" />\n</head>',
+                1,
+            )
+            body = body.replace('"/admin/static/', f'"{safe_prefix}/admin/static/')
+            body = body.replace('"/api/admin/', f'"{safe_prefix}/api/admin/')
+            return web.Response(text=body, content_type="text/html")
         return web.FileResponse(index_path)
 
     async def handle_auth_login(request: web.Request) -> web.Response:

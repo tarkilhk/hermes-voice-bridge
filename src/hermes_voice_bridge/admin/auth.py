@@ -116,8 +116,19 @@ class AdminAuthManager:
         parsed = urlparse(origin)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return False
+        origin_host = parsed.netloc.lower()
         expected_host = request.host.lower()
-        return parsed.netloc.lower() == expected_host
+        if origin_host == expected_host:
+            return True
+        # Home Assistant Supervisor Ingress proxies from 172.30.32.2 with X-Ingress-Path
+        # and X-Forwarded-Host after validating its own signed ingress session.
+        if request.remote == "172.30.32.2" and request.headers.get("X-Ingress-Path"):
+            forwarded_host = (
+                request.headers.get("X-Forwarded-Host", "").split(",", 1)[0].strip().lower()
+            )
+            if not forwarded_host or origin_host == forwarded_host:
+                return True
+        return False
 
     def authenticate_request(self, request: web.Request) -> tuple[bool, str | None]:
         """Return ``(authenticated, cookie_session_id)`` for ``request``."""
