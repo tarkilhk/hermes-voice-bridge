@@ -974,7 +974,8 @@
         if (msg.type === "snapshot") {
           applyDevicesPayload(msg.devices, msg.discovered_devices);
           if (msg.timeouts) renderTimeouts(msg.timeouts);
-        } else if (msg.type === "device_update" && msg.device) {
+          if (msg.hermes) renderHermesSettings(msg.hermes);
+        } else if ((msg.type === "device_updated" || msg.type === "device_update") && msg.device) {
           const stamped = { ...msg.device, _receivedAtMs: Date.now() };
           if (stamped.paired) {
             state.discoveredDevices = state.discoveredDevices.filter(
@@ -993,8 +994,13 @@
           }
           renderRooms();
           renderDiscovered();
-        } else if (msg.type === "timeouts_updated" && msg.timeouts) {
+        } else if (
+          (msg.type === "settings_updated" || msg.type === "timeouts_updated") &&
+          msg.timeouts
+        ) {
           renderTimeouts(msg.timeouts);
+        } else if (msg.type === "hermes_settings_updated" && msg.hermes) {
+          renderHermesSettings(msg.hermes);
         }
       } catch {
         /* ignore malformed ws frame */
