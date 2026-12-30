@@ -488,3 +488,74 @@ async def test_admin_ui_ha_ingress_path_rewriting_and_origin_guard() -> None:
     assert auth.verify_origin(spoof_req) is False
 
 
+@pytest.mark.asyncio
+async def test_in_ui_hermes_settings_live_update_and_restart_persistence(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    headers = {"Authorization": "Bearer admin-secret-123"}
+    secret_tok = "live-hermes-secret-xyz-999"
+
+    async with FakeHermesServer(token=secret_tok) as hermes:
+        # Boot with broken default URL and no token (simulating fresh HAOS add-on install).
+        initial_cfg = BridgeConfig(
+            hermes_base_url="http://127.0.0.1:1",
+            hermes_session_token="",
+            bridge_host="127.0.0.1",
+            admin_token="admin-secret-123",
+            bridge_state_path=str(state_file),
+        )
+        async with BridgeServer(initial_cfg, port=0) as server1:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{server1.base_url}/api/admin/settings/hermes", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["hermes"]["hermes_session_token_configured"] is False
+
+                # Save real Hermes URL, profile, and write-only token via UI API.
+                async with session.post(
+                    f"{server1.base_url}/api/admin/settings/hermes",
+                    headers=headers,
+                    json={
+                        "hermes_base_url": hermes.base_url,
+                        "hermes_profile": "home",
+                        "hermes_session_token": secret_tok,
+                        "inject_developer_persona": False,
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    raw_text = await resp.text()
+                    assert secret_tok not in raw_text
+                    data = json.loads(raw_text)
+                    assert data["hermes"]["hermes_base_url"] == hermes.base_url
+                    assert data["hermes"]["hermes_profile"] == "home"
+                    assert data["hermes"]["inject_developer_persona"] is False
+                    assert data["hermes"]["hermes_session_token_configured"] is True
+                    assert data["diagnostics"]["services"]["hermes"]["ok"] is True
+                    assert data["diagnostics"]["services"]["gpt_live"]["ok"] is True
+
+        # state.json never contains the secret; sibling hermes-secrets.json has mode 0600.
+        assert secret_tok not in state_file.read_text(encoding="utf-8")
+        secrets_file = tmp_path / "hermes-secrets.json"
+        assert secrets_file.is_file()
+        assert (secrets_file.stat().st_mode & 0o777) == 0o600
+
+        # Restart with blank env config: persisted URL, profile, persona, and token auto-restore.
+        async with BridgeServer(initial_cfg, port=0) as server2:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{server2.base_url}/api/admin/overview", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    raw_text = await resp.text()
+                    assert secret_tok not in raw_text
+                    overview = json.loads(raw_text)
+                    assert overview["hermes"]["hermes_base_url"] == hermes.base_url
+                    assert overview["hermes"]["hermes_profile"] == "home"
+                    assert overview["hermes"]["inject_developer_persona"] is False
+                    assert overview["hermes"]["hermes_session_token_configured"] is True
+                    assert overview["diagnostics"]["services"]["hermes"]["ok"] is True
+                    assert overview["diagnostics"]["services"]["gpt_live"]["ok"] is True
+
+
+

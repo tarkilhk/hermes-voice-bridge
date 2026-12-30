@@ -374,6 +374,10 @@ class GptLiveEngine(VoiceEngine):
         self._max_input_audio_frames = max_input_audio_frames
         self._max_output_audio_frames = max_output_audio_frames
 
+    def update_config(self, config: BridgeConfig) -> None:
+        """Apply updated runtime bridge configuration (e.g. persona toggle)."""
+        self._config = config
+
     async def check_preflight(self) -> VoiceLiveStatus:
         """Fail closed unless Hermes confirms ChatGPT subscription gpt-live availability."""
         status = await self._hermes.get_voice_live_status()

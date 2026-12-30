@@ -140,6 +140,7 @@ def mount_admin_routes(
                 "devices": registry.list_devices(paired=True),
                 "discovered_devices": registry.list_devices(paired=False),
                 "timeouts": coordinator.get_timeout_settings(),
+                "hermes": coordinator.get_hermes_settings(),
                 "diagnostics": diag_payload,
             }
         )
@@ -306,6 +307,61 @@ def mount_admin_routes(
         report = await diag_svc.run_all()
         return web.json_response(report)
 
+    async def handle_get_hermes_settings(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        return web.json_response({"ok": True, "hermes": coordinator.get_hermes_settings()})
+
+    async def handle_update_hermes_settings(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        url_val = payload.get("hermes_base_url")
+        profile_val = payload.get("hermes_profile")
+        token_val = payload.get("hermes_session_token")
+        persona_val = payload.get("inject_developer_persona")
+
+        if (
+            url_val is None
+            and profile_val is None
+            and token_val is None
+            and persona_val is None
+        ):
+            return _json_error(
+                400,
+                "missing_hermes_fields",
+                "Provide at least one Hermes setting to update.",
+            )
+        if url_val is not None and not isinstance(url_val, str):
+            return _json_error(400, "invalid_hermes_url", "hermes_base_url must be a string.")
+        if profile_val is not None and not isinstance(profile_val, str):
+            return _json_error(400, "invalid_hermes_profile", "hermes_profile must be a string.")
+        if token_val is not None and not isinstance(token_val, str):
+            return _json_error(
+                400, "invalid_hermes_token", "hermes_session_token must be a string."
+            )
+        if persona_val is not None and not isinstance(persona_val, bool):
+            return _json_error(
+                400,
+                "invalid_inject_developer_persona",
+                "inject_developer_persona must be a boolean.",
+            )
+
+        try:
+            updated = await coordinator.update_hermes_settings(
+                hermes_base_url=url_val,
+                hermes_profile=profile_val,
+                hermes_session_token=token_val,
+                inject_developer_persona=persona_val,
+            )
+        except ValueError as exc:
+            return _json_error(400, "invalid_hermes_settings", str(exc))
+
+        diag_svc.update_config(coordinator.config)
+        run_diag = request.query.get("diagnostics", "1").lower() not in ("0", "false", "no")
+        diag_payload = await diag_svc.run_all() if run_diag else None
+        return web.json_response(
+            {"ok": True, "hermes": updated, "diagnostics": diag_payload}
+        )
+
     async def handle_get_timeouts(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request)
         return web.json_response({"ok": True, "timeouts": coordinator.get_timeout_settings()})
@@ -460,6 +516,9 @@ def mount_admin_routes(
         "/api/admin/devices/{device_id}/wake-sensitivity", handle_wake_sensitivity
     )
     app.router.add_get("/api/admin/diagnostics", handle_diagnostics)
+    app.router.add_get("/api/admin/settings/hermes", handle_get_hermes_settings)
+    app.router.add_patch("/api/admin/settings/hermes", handle_update_hermes_settings)
+    app.router.add_post("/api/admin/settings/hermes", handle_update_hermes_settings)
     app.router.add_get("/api/admin/settings/timeouts", handle_get_timeouts)
     app.router.add_patch("/api/admin/settings/timeouts", handle_update_timeouts)
     app.router.add_post("/api/admin/settings/timeouts", handle_update_timeouts)

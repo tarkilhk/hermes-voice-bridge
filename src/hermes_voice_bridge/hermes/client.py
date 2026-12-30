@@ -68,6 +68,11 @@ class HermesClient:
     def config(self) -> BridgeConfig:
         return self._config
 
+    async def update_config(self, config: BridgeConfig) -> None:
+        """Apply updated Hermes connection settings and reset any open gateway WebSocket."""
+        self._config = config
+        await self._close_ws()
+
     @property
     def is_ws_connected(self) -> bool:
         return self._ws is not None and not self._ws.closed and self._ready_event.is_set()

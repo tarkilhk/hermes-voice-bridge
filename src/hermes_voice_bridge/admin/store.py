@@ -34,12 +34,22 @@ class PersistedDevice:
 
 
 @dataclass(frozen=True, slots=True)
+class PersistedHermesConfig:
+    """Non-sensitive Hermes gateway connection settings stored in ``state.json``."""
+
+    hermes_base_url: str | None = None
+    hermes_profile: str | None = None
+    inject_developer_persona: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PersistedState:
     """Loaded operational bridge state."""
 
     devices: dict[str, PersistedDevice]
     silence_timeout_s: float | None = None
     room_inactivity_timeout_s: float | None = None
+    hermes: PersistedHermesConfig | None = None
 
 
 class BridgeStateStore:
@@ -51,6 +61,57 @@ class BridgeStateStore:
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def secrets_path(self) -> Path:
+        return self._path.with_name("hermes-secrets.json")
+
+    def load_hermes_token(self) -> str | None:
+        """Load persisted write-only Hermes session token from sibling 0600 secrets file."""
+        if not self.secrets_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.secrets_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to read Hermes secrets from %s: %s", self.secrets_path, exc)
+            return None
+        if not isinstance(raw, dict):
+            return None
+        tok = raw.get("hermes_session_token")
+        if isinstance(tok, str) and tok.strip():
+            return tok.strip()
+        return None
+
+    def save_hermes_token(self, token: str) -> bool:
+        """Atomically persist write-only Hermes session token with 0600 permissions."""
+        cleaned = token.strip()
+        payload = {"version": STATE_SCHEMA_VERSION, "hermes_session_token": cleaned}
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        tmp_path: str | None = None
+        try:
+            self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{self.secrets_path.name}.",
+                suffix=".tmp",
+                dir=str(self.secrets_path.parent),
+            )
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.secrets_path)
+            tmp_path = None
+            return True
+        except Exception as exc:
+            logger.warning("Failed to persist Hermes secrets to %s: %s", self.secrets_path, exc)
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def load(self) -> PersistedState:
         """Load persisted devices and timeouts, returning empty state if absent or invalid."""
@@ -130,10 +191,36 @@ class BridgeStateStore:
             ):
                 room_inactivity_timeout_s = float(inact)
 
+        hermes_cfg: PersistedHermesConfig | None = None
+        raw_hermes = raw.get("hermes")
+        if isinstance(raw_hermes, dict):
+            raw_url = raw_hermes.get("hermes_base_url")
+            url_val = (
+                raw_url.strip().rstrip("/")
+                if isinstance(raw_url, str)
+                and raw_url.strip().startswith(("http://", "https://"))
+                else None
+            )
+            raw_prof = raw_hermes.get("hermes_profile")
+            prof_val = (
+                raw_prof.strip()
+                if isinstance(raw_prof, str) and raw_prof.strip()
+                else None
+            )
+            raw_persona = raw_hermes.get("inject_developer_persona")
+            persona_val = raw_persona if isinstance(raw_persona, bool) else None
+            if url_val is not None or prof_val is not None or persona_val is not None:
+                hermes_cfg = PersistedHermesConfig(
+                    hermes_base_url=url_val,
+                    hermes_profile=prof_val,
+                    inject_developer_persona=persona_val,
+                )
+
         return PersistedState(
             devices=devices,
             silence_timeout_s=silence_timeout_s,
             room_inactivity_timeout_s=room_inactivity_timeout_s,
+            hermes=hermes_cfg,
         )
 
     def save(
@@ -141,8 +228,9 @@ class BridgeStateStore:
         *,
         devices: dict[str, dict[str, Any]],
         timeouts: dict[str, float] | None = None,
+        hermes: dict[str, Any] | None = None,
     ) -> bool:
-        """Atomically persist paired device config and timeouts; never raises on I/O errors."""
+        """Atomically persist paired device config, timeouts, and non-secret Hermes settings."""
         sanitized_devices: dict[str, dict[str, Any]] = {}
         for dev_id, item in sorted(devices.items()):
             if not item.get("paired", False):
@@ -163,6 +251,12 @@ class BridgeStateStore:
             payload["timeouts"] = {
                 "silence_timeout_s": float(timeouts["silence_timeout_s"]),
                 "room_inactivity_timeout_s": float(timeouts["room_inactivity_timeout_s"]),
+            }
+        if hermes is not None:
+            payload["hermes"] = {
+                "hermes_base_url": str(hermes.get("hermes_base_url") or ""),
+                "hermes_profile": hermes.get("hermes_profile") or None,
+                "inject_developer_persona": bool(hermes.get("inject_developer_persona", True)),
             }
 
         serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"

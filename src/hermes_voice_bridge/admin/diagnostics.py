@@ -51,6 +51,10 @@ class AdminDiagnosticsService:
         self._voice_engine = voice_engine
         self._hermes_probe = hermes_probe
 
+    def update_config(self, config: BridgeConfig) -> None:
+        """Keep diagnostic redaction aligned with updated runtime bridge config."""
+        self._config = config
+
     def _sanitize(self, text: str) -> str:
         cleaned = sanitize_sensitive_text(text, self._config.hermes_session_token)
         cleaned = sanitize_sensitive_text(cleaned, self._config.admin_token)

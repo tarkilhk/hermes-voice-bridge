@@ -229,6 +229,16 @@
     themeLightBtn: document.getElementById("theme-light-btn"),
     themeDarkBtn: document.getElementById("theme-dark-btn"),
 
+    hermesSettingsForm: document.getElementById("hermes-settings-form"),
+    hermesUrlInput: document.getElementById("hermes-url-input"),
+    hermesProfileInput: document.getElementById("hermes-profile-input"),
+    hermesTokenInput: document.getElementById("hermes-token-input"),
+    toggleHermesTokenVis: document.getElementById("toggle-hermes-token-vis"),
+    hermesTokenStatus: document.getElementById("hermes-token-status"),
+    hermesPersonaCheckbox: document.getElementById("hermes-persona-checkbox"),
+    hermesSettingsFeedback: document.getElementById("hermes-settings-feedback"),
+    hermesSettingsSaveBtn: document.getElementById("hermes-settings-save-btn"),
+
     drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
     drawerCloudSub: document.getElementById("drawer-cloud-sub"),
@@ -832,6 +842,24 @@
     renderDiscovered();
   }
 
+  function renderHermesSettings(hermes) {
+    if (!hermes || !els.hermesUrlInput) return;
+    if (typeof hermes.hermes_base_url === "string") {
+      els.hermesUrlInput.value = hermes.hermes_base_url;
+    }
+    if (typeof hermes.hermes_profile === "string") {
+      els.hermesProfileInput.value = hermes.hermes_profile;
+    }
+    if (typeof hermes.inject_developer_persona === "boolean") {
+      els.hermesPersonaCheckbox.checked = hermes.inject_developer_persona;
+    }
+    if (els.hermesTokenStatus) {
+      els.hermesTokenStatus.textContent = hermes.hermes_session_token_configured
+        ? "Token saved"
+        : "Not set";
+    }
+  }
+
   async function loadOverview() {
     els.refreshAllBtn.disabled = true;
     try {
@@ -849,6 +877,7 @@
       hideAlert(els.globalFeedback);
       applyDevicesPayload(res.body.devices, res.body.discovered_devices);
       renderTimeouts(res.body.timeouts);
+      if (res.body.hermes) renderHermesSettings(res.body.hermes);
       if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
     } finally {
       els.refreshAllBtn.disabled = false;
@@ -1261,6 +1290,63 @@
       );
     }
   });
+
+  if (els.toggleHermesTokenVis && els.hermesTokenInput) {
+    els.toggleHermesTokenVis.addEventListener("click", () => {
+      const showing = els.hermesTokenInput.type === "text";
+      els.hermesTokenInput.type = showing ? "password" : "text";
+      els.toggleHermesTokenVis.textContent = showing ? "Show" : "Hide";
+      els.toggleHermesTokenVis.setAttribute("aria-pressed", showing ? "false" : "true");
+      els.hermesTokenInput.focus();
+    });
+  }
+
+  if (els.hermesSettingsForm) {
+    els.hermesSettingsForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideAlert(els.hermesSettingsFeedback);
+      const urlVal = els.hermesUrlInput.value.trim();
+      const profileVal = els.hermesProfileInput.value.trim();
+      const tokenVal = els.hermesTokenInput.value.trim();
+      const personaVal = Boolean(els.hermesPersonaCheckbox.checked);
+
+      const payload = {
+        hermes_base_url: urlVal,
+        hermes_profile: profileVal,
+        inject_developer_persona: personaVal,
+      };
+      if (tokenVal) {
+        payload.hermes_session_token = tokenVal;
+      }
+
+      els.hermesSettingsSaveBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/settings/hermes", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (res.ok && res.body) {
+          els.hermesTokenInput.value = "";
+          els.hermesTokenInput.type = "password";
+          if (els.toggleHermesTokenVis) {
+            els.toggleHermesTokenVis.textContent = "Show";
+            els.toggleHermesTokenVis.setAttribute("aria-pressed", "false");
+          }
+          renderHermesSettings(res.body.hermes);
+          if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
+          showAlert(els.hermesSettingsFeedback, "Saved Hermes connection settings and tested connectivity.", "ok");
+        } else if (res.status !== 401) {
+          showAlert(
+            els.hermesSettingsFeedback,
+            (res.body && res.body.message) || "Failed to save Hermes settings.",
+            "fault"
+          );
+        }
+      } finally {
+        els.hermesSettingsSaveBtn.disabled = false;
+      }
+    });
+  }
 
   els.timeoutsForm.addEventListener("click", (e) => {
     const silBtn = e.target.closest("[data-silence-preset]");

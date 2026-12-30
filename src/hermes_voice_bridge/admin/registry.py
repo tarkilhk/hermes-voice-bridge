@@ -148,12 +148,23 @@ class DeviceRegistry:
         self._clock = clock
         self._state_store = state_store
         self._timeouts_provider: Callable[[], dict[str, float]] | None = None
+        self._hermes_provider: Callable[[], dict[str, Any]] | None = None
         self._devices: dict[str, DeviceRecord] = {}
         self._listeners: list[AdminEventListener] = []
 
     def bind_timeouts_provider(self, provider: Callable[[], dict[str, float]]) -> None:
         """Bind a callback supplying current timeout settings for state persistence."""
         self._timeouts_provider = provider
+
+    def bind_hermes_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
+        """Bind a callback supplying non-secret Hermes connection settings for persistence."""
+        self._hermes_provider = provider
+
+    def save_hermes_token(self, token: str) -> bool:
+        """Persist a write-only Hermes session token to the sibling 0600 secrets file."""
+        if self._state_store is None:
+            return False
+        return self._state_store.save_hermes_token(token)
 
     def hydrate_devices(self, persisted_devices: dict[str, PersistedDevice]) -> None:
         """Load persisted paired speakers into the registry in offline state on startup."""
@@ -175,13 +186,21 @@ class DeviceRegistry:
                 sink=None,
             )
 
-    def persist_state(self, *, timeouts: dict[str, float] | None = None) -> bool:
-        """Persist paired devices and current timeouts if a ``state_store`` is configured."""
+    def persist_state(
+        self,
+        *,
+        timeouts: dict[str, float] | None = None,
+        hermes: dict[str, Any] | None = None,
+    ) -> bool:
+        """Persist paired devices, timeouts, and non-secret Hermes settings if configured."""
         if self._state_store is None:
             return False
         effective_timeouts = timeouts
         if effective_timeouts is None and self._timeouts_provider is not None:
             effective_timeouts = self._timeouts_provider()
+        effective_hermes = hermes
+        if effective_hermes is None and self._hermes_provider is not None:
+            effective_hermes = self._hermes_provider()
         devices_payload = {
             dev_id: {
                 "display_name": rec.display_name,
@@ -192,7 +211,11 @@ class DeviceRegistry:
             }
             for dev_id, rec in self._devices.items()
         }
-        return self._state_store.save(devices=devices_payload, timeouts=effective_timeouts)
+        return self._state_store.save(
+            devices=devices_payload,
+            timeouts=effective_timeouts,
+            hermes=effective_hermes,
+        )
 
     @property
     def stale_after_s(self) -> float:

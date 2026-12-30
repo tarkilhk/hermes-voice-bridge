@@ -55,6 +55,28 @@ class BridgeServer:
         delegation_hold_max_s: float = DEFAULT_DELEGATION_HOLD_MAX_S,
         aside_settle_s: float | None = None,
     ) -> None:
+        self._state_store = (
+            BridgeStateStore(config.bridge_state_path) if config.bridge_state_path else None
+        )
+        persisted = self._state_store.load() if self._state_store is not None else None
+        persisted_token = (
+            self._state_store.load_hermes_token() if self._state_store is not None else None
+        )
+        config_updates: dict[str, Any] = {}
+        if persisted is not None and persisted.hermes is not None:
+            if persisted.hermes.hermes_base_url is not None:
+                config_updates["hermes_base_url"] = persisted.hermes.hermes_base_url
+            if persisted.hermes.hermes_profile is not None:
+                config_updates["hermes_profile"] = persisted.hermes.hermes_profile
+            if persisted.hermes.inject_developer_persona is not None:
+                config_updates["inject_developer_persona"] = (
+                    persisted.hermes.inject_developer_persona
+                )
+        if persisted_token:
+            config_updates["hermes_session_token"] = persisted_token
+        if config_updates:
+            config = replace(config, **config_updates)
+
         self._config = config
         self._host = config.bridge_host if host is None else host
         self._bind_port = config.bridge_port if port is None else port
@@ -66,10 +88,6 @@ class BridgeServer:
         self._resilience_policy: ResiliencePolicy = (
             resilience_policy or VoiceResiliencePolicy(config=config)
         )
-        self._state_store = (
-            BridgeStateStore(config.bridge_state_path) if config.bridge_state_path else None
-        )
-        persisted = self._state_store.load() if self._state_store is not None else None
         if persisted is not None:
             if persisted.silence_timeout_s is not None:
                 setter = getattr(self._resilience_policy, "set_silence_timeout_s", None)
@@ -98,6 +116,7 @@ class BridgeServer:
             aside_settle_s=aside_settle_s,
         )
         self._device_registry.bind_timeouts_provider(self._coordinator.get_timeout_settings)
+        self._device_registry.bind_hermes_provider(self._coordinator.get_hermes_settings)
         self._app = create_room_app(
             self._coordinator,
             admin_auth=admin_auth,

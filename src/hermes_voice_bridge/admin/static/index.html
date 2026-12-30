@@ -308,6 +308,74 @@
                 <p class="aperture-sub" data-diag-summary="gpt_live">Run a connection check to verify subscription readiness.</p>
               </div>
             </div>
+
+            <hr class="hairline" />
+
+            <form id="hermes-settings-form" class="stack-md">
+              <div class="options-grid-2">
+                <div class="field-group">
+                  <label for="hermes-url-input" class="field-label">Hermes Gateway URL</label>
+                  <input
+                    id="hermes-url-input"
+                    type="url"
+                    required
+                    class="text-input mono"
+                    placeholder="http://10.203.203.5:9119"
+                  />
+                  <p class="detail-text hint-copy">LAN or HTTPS base URL of your unmodified Hermes gateway.</p>
+                </div>
+
+                <div class="field-group">
+                  <label for="hermes-profile-input" class="field-label">Hermes Profile</label>
+                  <input
+                    id="hermes-profile-input"
+                    type="text"
+                    class="text-input mono"
+                    placeholder="default"
+                  />
+                  <p class="detail-text hint-copy">Profile configured with <span class="mono">voice.gpt_live.auth: subscription</span>.</p>
+                </div>
+              </div>
+
+              <div class="options-grid-2">
+                <div class="field-group">
+                  <div class="label-with-unit">
+                    <label for="hermes-token-input" class="field-label">Hermes Session Token</label>
+                    <span id="hermes-token-status" class="mono unit-hint">Not set</span>
+                  </div>
+                  <div class="token-field">
+                    <input
+                      id="hermes-token-input"
+                      type="password"
+                      autocomplete="off"
+                      class="token-input mono"
+                      placeholder="Paste token (leave blank to keep saved)"
+                    />
+                    <button
+                      type="button"
+                      id="toggle-hermes-token-vis"
+                      class="token-vis-btn"
+                      aria-pressed="false"
+                    >Show</button>
+                  </div>
+                  <p class="detail-text hint-copy">Write-only. Stored locally with 0600 permissions and never sent back to browsers.</p>
+                </div>
+
+                <div class="field-group">
+                  <label for="hermes-persona-checkbox" class="field-label">Voice persona</label>
+                  <label class="checkbox-row">
+                    <input id="hermes-persona-checkbox" type="checkbox" checked />
+                    <span>Inject Hermes persona on unmodified Hermes builds</span>
+                  </label>
+                  <p class="detail-text hint-copy">Keeps GPT-Live identifying as Hermes instead of ChatGPT.</p>
+                </div>
+              </div>
+
+              <p id="hermes-settings-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+              <div class="action-row">
+                <button type="submit" id="hermes-settings-save-btn" class="btn btn-primary">Save &amp; test connection</button>
+              </div>
+            </form>
           </div>
 
           <!-- Band 3: Independent Timeouts -->

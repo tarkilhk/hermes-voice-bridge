@@ -1,5 +1,5 @@
 name: Hermes Voice Bridge
-version: "0.2.3"
+version: "0.2.4"
 slug: hermes_voice_bridge
 description: >-
   Headless full-duplex voice bridge connecting Home Assistant Voice PE room
@@ -14,27 +14,15 @@ startup: services
 boot: auto
 ingress: true
 ingress_port: 8765
-panel_icon: mdi:microphone-message
+panel_icon: mdi:feather
 panel_title: Hermes Voice
 ports:
   8765/tcp: 8765
 ports_description:
-  8765/tcp: Bridge WebSocket endpoint for room speakers and local Admin UI (/admin)
+  8765/tcp: Bridge WebSocket endpoint for room speakers and direct LAN Admin UI (/admin)
 options:
-  hermes_base_url: "http://127.0.0.1:8080"
-  hermes_session_token: ""
-  hermes_profile: "default"
   admin_token: ""
-  silence_timeout_s: 15
-  room_inactivity_timeout_s: 1800
-  inject_developer_persona: true
   log_level: "INFO"
 schema:
-  hermes_base_url: url
-  hermes_session_token: password
-  hermes_profile: str?
   admin_token: password
-  silence_timeout_s: float(1,600)
-  room_inactivity_timeout_s: float(30,86400)
-  inject_developer_persona: bool
   log_level: list(DEBUG|INFO|WARNING|ERROR)

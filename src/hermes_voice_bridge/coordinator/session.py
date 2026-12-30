@@ -7,7 +7,7 @@ import logging
 import re
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
@@ -706,6 +706,59 @@ class VoiceCoordinator:
     @property
     def device_registry(self) -> Any:
         return self._device_registry
+
+    def get_hermes_settings(self) -> dict[str, Any]:
+        """Return sanitized Hermes gateway settings (never exposes the session token)."""
+        return {
+            "hermes_base_url": self._config.hermes_base_url,
+            "hermes_profile": self._config.hermes_profile or "",
+            "inject_developer_persona": bool(self._config.inject_developer_persona),
+            "hermes_session_token_configured": bool(self._config.hermes_session_token),
+        }
+
+    async def update_hermes_settings(
+        self,
+        *,
+        hermes_base_url: str | None = None,
+        hermes_profile: str | None = None,
+        hermes_session_token: str | None = None,
+        inject_developer_persona: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update Hermes connection settings live and persist them cleanly."""
+        updates: dict[str, Any] = {}
+        if hermes_base_url is not None:
+            updates["hermes_base_url"] = hermes_base_url
+        if hermes_profile is not None:
+            updates["hermes_profile"] = hermes_profile.strip() or None
+        if hermes_session_token is not None and hermes_session_token.strip():
+            updates["hermes_session_token"] = hermes_session_token.strip()
+        if inject_developer_persona is not None:
+            updates["inject_developer_persona"] = bool(inject_developer_persona)
+
+        new_config = replace(self._config, **updates) if updates else self._config
+        self._config = new_config
+
+        hermes_updater = getattr(self._hermes, "update_config", None)
+        if callable(hermes_updater):
+            res = hermes_updater(new_config)
+            if asyncio.iscoroutine(res):
+                await res
+
+        engine_updater = getattr(self._voice_engine, "update_config", None)
+        if callable(engine_updater):
+            engine_updater(new_config)
+
+        if "hermes_session_token" in updates:
+            save_tok = getattr(self._device_registry, "save_hermes_token", None)
+            if callable(save_tok):
+                save_tok(new_config.hermes_session_token)
+
+        sanitized = self.get_hermes_settings()
+        persist = getattr(self._device_registry, "persist_state", None)
+        if callable(persist):
+            persist(hermes=sanitized)
+        await self._device_registry.notify_event("hermes_settings_updated", {"hermes": sanitized})
+        return sanitized
 
     def get_timeout_settings(self) -> dict[str, float]:
         """Return the two independent timeout settings (Live voice silence & Room inactivity)."""
