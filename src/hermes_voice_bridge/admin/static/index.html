@@ -272,92 +272,516 @@
         </main>
       </div>
 
-      <!-- SCREEN 2: Dedicated Options Screen -->
+      <!-- SCREEN 2: Dedicated Options Workbench -->
       <section id="options-screen" class="options-screen hidden" aria-labelledby="options-heading">
         <div class="house-bar">
           <div class="house-summary">
-            <h1 id="options-heading" class="legend house-title" tabindex="-1">CONSOLE OPTIONS</h1>
+            <h1 id="options-heading" class="legend house-title" tabindex="-1">OPTIONS</h1>
             <span class="house-dot" aria-hidden="true">·</span>
-            <span class="legend">APPEARANCE, SPEAKERS, TIMEOUTS &amp; CONNECTIONS</span>
+            <span id="options-section-crumb" class="legend">VOICE &amp; TIMING</span>
           </div>
           <div class="house-actions">
-            <button type="button" id="back-to-rooms-btn" class="btn btn-quiet">← Back to rooms</button>
-          </div>
-        </div>
-
-        <div class="options-body">
-          <!-- Band 1: Appearance -->
-          <div class="options-band options-band-inline">
-            <div class="stack-xs">
-              <h2 class="band-title">Appearance</h2>
-              <p class="detail-text">Switch between cool porcelain light and anodized graphite dark over the Chladni canvas.</p>
-            </div>
             <div class="theme-seg" role="group" aria-label="Console theme">
               <button type="button" id="theme-light-btn" class="theme-seg-btn" data-set-theme="light" aria-pressed="false">Light</button>
               <button type="button" id="theme-dark-btn" class="theme-seg-btn" data-set-theme="dark" aria-pressed="true">Dark</button>
             </div>
+            <button type="button" id="back-to-rooms-btn" class="btn btn-quiet">← Back to rooms</button>
           </div>
+        </div>
 
-          <!-- Band 2: Bridge Connections -->
-          <div class="options-band">
-            <div class="band-head">
-              <div class="stack-xs">
-                <h2 class="band-title">Bridge connections</h2>
-                <p class="detail-text">Verify Hermes Gateway reachability and ChatGPT subscription voice readiness independently.</p>
-              </div>
-              <button type="button" id="panel-check-connections-btn" class="btn btn-secondary">Check connections</button>
+        <div class="options-workbench">
+          <!-- Left Navigation Rail -->
+          <nav class="options-nav" aria-label="Options categories">
+            <div id="options-tablist" class="options-tablist" role="tablist" aria-orientation="vertical">
+              <button
+                type="button"
+                id="opt-tab-voice"
+                class="opt-tab"
+                role="tab"
+                aria-selected="true"
+                aria-controls="opt-panel-voice"
+                data-options-tab="voice"
+              >
+                <span class="opt-tab-row">
+                  <span class="opt-tab-label">Voice &amp; timing</span>
+                </span>
+                <span id="opt-nav-voice-meta" class="opt-tab-meta mono">Default · 15 s / 30 min</span>
+              </button>
+
+              <button
+                type="button"
+                id="opt-tab-speakers"
+                class="opt-tab"
+                role="tab"
+                aria-selected="false"
+                aria-controls="opt-panel-speakers"
+                tabindex="-1"
+                data-options-tab="speakers"
+              >
+                <span class="opt-tab-row">
+                  <span class="opt-tab-label">Speakers</span>
+                  <span id="opt-nav-speakers-badge" class="rail-badge mono hidden"></span>
+                </span>
+                <span id="opt-nav-speakers-meta" class="opt-tab-meta mono">All paired</span>
+              </button>
+
+              <button
+                type="button"
+                id="opt-tab-wake-words"
+                class="opt-tab"
+                role="tab"
+                aria-selected="false"
+                aria-controls="opt-panel-wake-words"
+                tabindex="-1"
+                data-options-tab="wake-words"
+              >
+                <span class="opt-tab-row">
+                  <span class="opt-tab-label">Wake words</span>
+                </span>
+                <span id="opt-nav-ww-meta" class="opt-tab-meta mono">Built-in models</span>
+              </button>
+
+              <button
+                type="button"
+                id="opt-tab-household"
+                class="opt-tab"
+                role="tab"
+                aria-selected="false"
+                aria-controls="opt-panel-household"
+                tabindex="-1"
+                data-options-tab="household"
+              >
+                <span class="opt-tab-row">
+                  <span class="opt-tab-label">Household voices</span>
+                </span>
+                <span id="opt-nav-household-meta" class="opt-tab-meta mono">Off · 0 enrolled</span>
+              </button>
+
+              <button
+                type="button"
+                id="opt-tab-connection"
+                class="opt-tab"
+                role="tab"
+                aria-selected="false"
+                aria-controls="opt-panel-connection"
+                tabindex="-1"
+                data-options-tab="connection"
+              >
+                <span class="opt-tab-row">
+                  <span class="opt-tab-label">Connection</span>
+                  <span id="opt-nav-conn-dot" class="opt-status-dot" aria-hidden="true"></span>
+                </span>
+                <span id="opt-nav-conn-meta" class="opt-tab-meta mono">Not checked</span>
+              </button>
             </div>
-            <p id="diagnostics-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-            <div class="options-grid-2">
-              <div id="diag-hermes" class="aperture aperture-block">
-                <div class="diag-top">
-                  <strong class="diag-name">Hermes Gateway</strong>
-                  <span class="status-label mono" data-diag-badge="hermes">Not checked</span>
-                </div>
-                <p class="aperture-sub" data-diag-summary="hermes">Run a connection check to verify reachability.</p>
-              </div>
+          </nav>
 
-              <div id="diag-gpt-live" class="aperture aperture-block">
-                <div class="diag-top">
-                  <strong class="diag-name">GPT-Live Voice</strong>
-                  <span class="status-label mono" data-diag-badge="gpt_live">Not checked</span>
-                </div>
-                <p class="aperture-sub" data-diag-summary="gpt_live">Run a connection check to verify subscription readiness.</p>
-              </div>
-            </div>
+          <!-- Right Focused Settings Workspace -->
+          <div class="options-workspace">
+            <!-- Panel 1: Voice & Timing -->
+            <section
+              id="opt-panel-voice"
+              class="opt-panel"
+              role="tabpanel"
+              aria-labelledby="opt-tab-voice"
+              data-options-panel="voice"
+            >
+              <header class="opt-panel-head">
+                <h2 class="opt-panel-title">Voice &amp; timing</h2>
+                <p class="detail-text">Choose the assistant voice and control how long calls stay open.</p>
+              </header>
 
-            <hr class="hairline" />
-
-            <form id="hermes-settings-form" class="stack-md">
-              <div class="options-grid-2">
-                <div class="field-group">
-                  <label for="hermes-url-input" class="field-label">Hermes Gateway URL</label>
-                  <input
-                    id="hermes-url-input"
-                    type="url"
-                    required
-                    class="text-input mono"
-                    placeholder="http://10.203.203.5:9119"
-                  />
-                  <p class="detail-text hint-copy">LAN or HTTPS base URL of your unmodified Hermes gateway.</p>
+              <form id="hermes-voice-form" class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Assistant voice</h3>
+                  <span id="hermes-voice-active" class="status-pill mono">Not checked</span>
                 </div>
 
-                <div class="field-group">
-                  <label for="hermes-profile-input" class="field-label">Hermes Profile</label>
-                  <input
-                    id="hermes-profile-input"
-                    type="text"
-                    class="text-input mono"
-                    placeholder="default"
-                  />
-                  <p class="detail-text hint-copy">Profile configured with <span class="mono">voice.gpt_live.auth: subscription</span>.</p>
+                <div class="voice-picker-bar">
+                  <label for="hermes-voice-select" class="sr-only">GPT-Live voice</label>
+                  <select id="hermes-voice-select" class="text-input"></select>
+                  <button type="button" id="hermes-voice-preview-btn" class="btn btn-secondary">Preview voice</button>
+                  <button type="submit" id="hermes-voice-save-btn" class="btn btn-primary">Save voice</button>
                 </div>
-              </div>
 
-              <div class="options-grid-2">
+                <audio id="hermes-voice-preview-audio" class="hidden" controls preload="none"></audio>
+                <p id="hermes-voice-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <p class="detail-text hint-copy">Applies to all speakers on this profile starting on the next voice call.</p>
+              </form>
+
+              <hr class="hairline" />
+
+              <form id="voice-persona-form" class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Voice instructions (Alfred)</h3>
+                  <span id="voice-persona-status" class="status-pill mono">Default</span>
+                </div>
+
                 <div class="field-group">
                   <div class="label-with-unit">
-                    <label for="hermes-token-input" class="field-label">Hermes Session Token</label>
+                    <label for="voice-persona-input" class="field-label">GPT-Live system prompt</label>
+                    <span id="voice-persona-chars" class="mono unit-hint">0 / 4000</span>
+                  </div>
+                  <textarea
+                    id="voice-persona-input"
+                    rows="8"
+                    maxlength="4000"
+                    class="text-input persona-textarea"
+                    placeholder="Instructions injected into GPT-Live at the start of every call..."
+                  ></textarea>
+                  <p class="detail-text hint-copy">
+                    Controls Alfred's personality, spoken style, and what delegates to Hermes. Room and device names are appended automatically on every call; takes effect immediately on the next wake.
+                  </p>
+                </div>
+
+                <p id="voice-persona-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <div class="action-row">
+                  <button type="submit" id="voice-persona-save-btn" class="btn btn-primary">Save instructions</button>
+                  <button type="button" id="voice-persona-reset-btn" class="btn btn-secondary">Reset to default</button>
+                </div>
+              </form>
+
+              <hr class="hairline" />
+
+              <form id="timeouts-form" class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Conversation timeouts</h3>
+                </div>
+
+                <div class="timeout-setting">
+                  <div class="label-with-unit">
+                    <label for="silence-timeout-input" class="field-label">Live voice silence</label>
+                    <span id="silence-seconds-readout" class="mono unit-hint">15 s</span>
+                  </div>
+                  <div class="timeout-control-row">
+                    <div class="preset-row" role="group" aria-label="Live voice silence presets">
+                      <button type="button" class="preset-chip mono" data-silence-preset="10">10s</button>
+                      <button type="button" class="preset-chip mono" data-silence-preset="15">15s</button>
+                      <button type="button" class="preset-chip mono" data-silence-preset="30">30s</button>
+                      <button type="button" class="preset-chip mono" data-silence-preset="60">60s</button>
+                    </div>
+                    <div class="unit-input-wrap">
+                      <input
+                        id="silence-timeout-input"
+                        type="number"
+                        min="1"
+                        step="1"
+                        required
+                        aria-label="Custom live voice silence in seconds"
+                        class="text-input mono unit-input"
+                      />
+                      <span class="unit-suffix mono" aria-hidden="true">s</span>
+                    </div>
+                  </div>
+                  <p class="detail-text hint-copy">Ends the live voice stream after silence while keeping the room conversation resumable.</p>
+                </div>
+
+                <div class="timeout-setting">
+                  <div class="label-with-unit">
+                    <label for="inactivity-timeout-input" class="field-label">Room conversation window</label>
+                    <span id="inactivity-minutes-readout" class="mono unit-hint">30 min</span>
+                  </div>
+                  <div class="timeout-control-row">
+                    <div class="preset-row" role="group" aria-label="Room inactivity presets">
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="900">15m</button>
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="1800">30m</button>
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="3600">1h</button>
+                      <button type="button" class="preset-chip mono" data-inactivity-preset="7200">2h</button>
+                    </div>
+                    <div class="unit-input-wrap">
+                      <input
+                        id="inactivity-timeout-input"
+                        type="number"
+                        min="1"
+                        step="1"
+                        required
+                        aria-label="Custom room conversation window in seconds"
+                        class="text-input mono unit-input"
+                      />
+                      <span class="unit-suffix mono" aria-hidden="true">s</span>
+                    </div>
+                  </div>
+                  <p class="detail-text hint-copy">Starts a fresh conversation on the next wake after this period of inactivity.</p>
+                </div>
+
+                <p id="timeouts-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <div class="action-row">
+                  <button type="submit" class="btn btn-primary">Save timeouts</button>
+                </div>
+              </form>
+            </section>
+
+            <!-- Panel 2: Speakers -->
+            <section
+              id="opt-panel-speakers"
+              class="opt-panel hidden"
+              role="tabpanel"
+              aria-labelledby="opt-tab-speakers"
+              data-options-panel="speakers"
+            >
+              <header class="opt-panel-head">
+                <h2 class="opt-panel-title">Speakers</h2>
+                <p class="detail-text">Pair newly discovered LAN speakers to a room.</p>
+              </header>
+
+              <div class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Unpaired speakers</h3>
+                  <span id="discovered-count-pill" class="status-pill mono">0 waiting</span>
+                </div>
+
+                <p id="discovered-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <div id="discovered-list" class="opt-row-list"></div>
+                <div id="discovered-empty" class="opt-empty-well">
+                  <p class="opt-empty-title">No unpaired speakers on the local network</p>
+                  <p class="detail-text hint-copy">Power on a Voice PE speaker on this Wi-Fi network and it will appear here automatically.</p>
+                </div>
+              </div>
+
+              <hr class="hairline" />
+
+              <details id="sim-details" class="sim-details">
+                <summary class="sim-summary">Register simulated speaker</summary>
+                <div class="disclosure-body">
+                  <p class="detail-text hint-copy">Register a simulated device ID to test pairing and room controls without physical hardware.</p>
+                  <form id="discover-sim-form" class="sim-form-grid">
+                    <div class="field-group">
+                      <label for="sim-device-id" class="field-label">Device ID</label>
+                      <input id="sim-device-id" type="text" required class="text-input mono" placeholder="speaker-hallway" />
+                    </div>
+                    <div class="field-group">
+                      <label for="sim-device-name" class="field-label">Display name</label>
+                      <input id="sim-device-name" type="text" class="text-input" placeholder="Hallway speaker" />
+                    </div>
+                    <div class="action-row sim-submit-col">
+                      <button type="submit" class="btn btn-primary">Discover speaker</button>
+                    </div>
+                  </form>
+                </div>
+              </details>
+            </section>
+
+            <!-- Panel 3: Wake Words -->
+            <section
+              id="opt-panel-wake-words"
+              class="opt-panel hidden"
+              role="tabpanel"
+              aria-labelledby="opt-tab-wake-words"
+              data-options-panel="wake-words"
+            >
+              <header class="opt-panel-head">
+                <h2 class="opt-panel-title">Wake words</h2>
+                <p class="detail-text">Models available to assign per speaker over Wi-Fi without reflashing.</p>
+              </header>
+
+              <div class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Installed models</h3>
+                  <span id="wake-words-count-pill" class="status-pill mono">Built-in</span>
+                </div>
+
+                <p id="wake-words-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <div id="wake-words-list" class="opt-row-list"></div>
+              </div>
+
+              <hr class="hairline" />
+
+              <details id="upload-wake-word-details" class="sim-details">
+                <summary class="sim-summary">Upload custom wake word (.json + .tflite)</summary>
+                <div class="disclosure-body">
+                  <p class="detail-text hint-copy">Upload a <span class="mono">microWakeWord</span> v2 manifest and quantized <span class="mono">.tflite</span> file (max 512 KB).</p>
+                  <form id="upload-wake-word-form" class="stack-md">
+                    <div class="options-grid-2">
+                      <div class="field-group">
+                        <label for="ww-manifest-file" class="field-label">Manifest (.json)</label>
+                        <input id="ww-manifest-file" type="file" accept=".json,application/json" required class="text-input" />
+                      </div>
+                      <div class="field-group">
+                        <label for="ww-tflite-file" class="field-label">Model weights (.tflite)</label>
+                        <input id="ww-tflite-file" type="file" accept=".tflite,application/octet-stream" required class="text-input" />
+                      </div>
+                    </div>
+                    <div class="action-row">
+                      <button type="submit" id="upload-wake-word-btn" class="btn btn-primary">Upload wake word</button>
+                    </div>
+                  </form>
+                </div>
+              </details>
+            </section>
+
+            <!-- Panel 4: Household Voices -->
+            <section
+              id="opt-panel-household"
+              class="opt-panel hidden"
+              role="tabpanel"
+              aria-labelledby="opt-tab-household"
+              data-options-panel="household"
+            >
+              <header class="opt-panel-head opt-panel-head-row">
+                <div class="stack-xs">
+                  <h2 class="opt-panel-title">Household voices</h2>
+                  <p class="detail-text">Local CPU speaker recognition. Only mathematical embeddings are stored; zero audio is saved or sent to the cloud.</p>
+                </div>
+                <span id="speaker-model-status" class="status-pill mono">Model loads on first sample</span>
+              </header>
+
+              <p id="speakers-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+
+              <form id="speaker-settings-form" class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Recognition policy</h3>
+                </div>
+
+                <div class="toggle-stack">
+                  <label class="toggle-row" for="speaker-enabled-checkbox">
+                    <input id="speaker-enabled-checkbox" type="checkbox" />
+                    <span class="toggle-copy">
+                      <span class="toggle-title">Enable local household speaker recognition</span>
+                      <span class="detail-text hint-copy">Identify enrolled household members on incoming voice requests.</span>
+                    </span>
+                  </label>
+
+                  <label class="toggle-row" for="speaker-guest-checkbox">
+                    <input id="speaker-guest-checkbox" type="checkbox" />
+                    <span class="toggle-copy">
+                      <span class="toggle-title">Guest isolation for unrecognized voices</span>
+                      <span class="detail-text hint-copy">Block Hermes delegation and household tools for unknown voices. Personalization only, never authentication.</span>
+                    </span>
+                  </label>
+                </div>
+
+                <div class="field-group">
+                  <div class="range-row">
+                    <label for="speaker-threshold-input" class="field-label">Match similarity threshold</label>
+                    <output id="speaker-threshold-value" for="speaker-threshold-input" class="mono metric-value">0.60</output>
+                  </div>
+                  <div class="range-wrap">
+                    <input id="speaker-threshold-input" type="range" min="0.30" max="0.95" step="0.05" value="0.60" class="range-input" />
+                  </div>
+                  <div class="range-scale mono" aria-hidden="true">
+                    <span>0.30 Lenient</span>
+                    <span>0.60 Default</span>
+                    <span>0.95 Strict</span>
+                  </div>
+                </div>
+
+                <div class="action-row">
+                  <button type="submit" id="speaker-settings-save-btn" class="btn btn-primary">Save voice settings</button>
+                </div>
+              </form>
+
+              <hr class="hairline" />
+
+              <div class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Enrolled members</h3>
+                  <div class="inline-mic-picker">
+                    <label for="speaker-capture-source" class="legend">MIC</label>
+                    <select id="speaker-capture-source" class="text-input compact-select">
+                      <option value="browser">Browser microphone (3.5s)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="speaker-members-list" class="opt-row-list"></div>
+                <div id="speaker-members-empty" class="opt-empty-well">
+                  <p class="opt-empty-title">No household members enrolled</p>
+                  <p class="detail-text hint-copy">Add a household member below, then record 2–3 short natural sentences using a local speaker or browser mic.</p>
+                </div>
+
+                <form id="add-member-form" class="sim-form-grid add-member-bar">
+                  <div class="field-group">
+                    <label for="member-name-input" class="field-label">Member name</label>
+                    <input id="member-name-input" type="text" required class="text-input" placeholder="e.g. Tarkil" />
+                  </div>
+                  <div class="field-group">
+                    <label for="member-profile-input" class="field-label">Hermes profile (optional)</label>
+                    <input id="member-profile-input" type="text" class="text-input mono" placeholder="Bridge default" />
+                  </div>
+                  <div class="action-row sim-submit-col">
+                    <button type="submit" id="add-member-btn" class="btn btn-secondary">Add member</button>
+                  </div>
+                </form>
+
+                <div class="calibration-strip">
+                  <div class="stack-xs calibration-copy">
+                    <span class="field-label">Live match calibration</span>
+                    <p id="speaker-test-result" class="detail-text mono">Enroll at least one member, then run a 3.5s test to inspect similarity scores.</p>
+                  </div>
+                  <button type="button" id="test-speaker-btn" class="btn btn-secondary">Test voice match (3.5s)</button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Panel 5: Connection -->
+            <section
+              id="opt-panel-connection"
+              class="opt-panel hidden"
+              role="tabpanel"
+              aria-labelledby="opt-tab-connection"
+              data-options-panel="connection"
+            >
+              <header class="opt-panel-head opt-panel-head-row">
+                <div class="stack-xs">
+                  <h2 class="opt-panel-title">Connection</h2>
+                  <p class="detail-text">Service health and Hermes Gateway configuration.</p>
+                </div>
+                <button type="button" id="panel-check-connections-btn" class="btn btn-secondary">Check connections</button>
+              </header>
+
+              <p id="diagnostics-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+
+              <div class="options-grid-2">
+                <div id="diag-hermes" class="aperture aperture-block">
+                  <div class="diag-top">
+                    <strong class="diag-name">Hermes Gateway</strong>
+                    <span class="status-label mono" data-diag-badge="hermes">Not checked</span>
+                  </div>
+                  <p class="aperture-sub" data-diag-summary="hermes">Run a connection check to verify reachability.</p>
+                </div>
+
+                <div id="diag-gpt-live" class="aperture aperture-block">
+                  <div class="diag-top">
+                    <strong class="diag-name">GPT-Live Voice</strong>
+                    <span class="status-label mono" data-diag-badge="gpt_live">Not checked</span>
+                  </div>
+                  <p class="aperture-sub" data-diag-summary="gpt_live">Run a connection check to verify subscription readiness.</p>
+                </div>
+              </div>
+
+              <hr class="hairline" />
+
+              <form id="hermes-settings-form" class="opt-group">
+                <div class="opt-group-head">
+                  <h3 class="opt-group-title">Hermes gateway</h3>
+                </div>
+
+                <div class="options-grid-2">
+                  <div class="field-group">
+                    <label for="hermes-url-input" class="field-label">Gateway URL</label>
+                    <input
+                      id="hermes-url-input"
+                      type="url"
+                      required
+                      class="text-input mono"
+                      placeholder="http://10.203.203.5:9119"
+                    />
+                  </div>
+
+                  <div class="field-group">
+                    <label for="hermes-profile-input" class="field-label">Profile</label>
+                    <input
+                      id="hermes-profile-input"
+                      type="text"
+                      class="text-input mono"
+                      placeholder="default"
+                    />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <div class="label-with-unit">
+                    <label for="hermes-token-input" class="field-label">Session token</label>
                     <span id="hermes-token-status" class="mono unit-hint">Not set</span>
                   </div>
                   <div class="token-field">
@@ -375,268 +799,25 @@
                       aria-pressed="false"
                     >Show</button>
                   </div>
-                  <p class="detail-text hint-copy">Write-only. Stored locally with 0600 permissions and never sent back to browsers.</p>
+                  <p class="detail-text hint-copy">Write-only, stored locally (<span class="mono">0600</span>) and never sent back to browsers.</p>
                 </div>
 
-                <div class="field-group">
-                  <label for="hermes-persona-checkbox" class="field-label">Voice persona</label>
-                  <label class="checkbox-row">
+                <div class="toggle-stack">
+                  <label class="toggle-row" for="hermes-persona-checkbox">
                     <input id="hermes-persona-checkbox" type="checkbox" checked />
-                    <span>Inject Hermes persona on unmodified Hermes builds</span>
+                    <span class="toggle-copy">
+                      <span class="toggle-title">Inject Hermes persona</span>
+                      <span class="detail-text hint-copy">Keep GPT-Live identifying as Hermes on unmodified builds.</span>
+                    </span>
                   </label>
-                  <p class="detail-text hint-copy">Keeps GPT-Live identifying as Hermes instead of ChatGPT.</p>
-                </div>
-              </div>
-
-              <p id="hermes-settings-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-              <div class="action-row">
-                <button type="submit" id="hermes-settings-save-btn" class="btn btn-primary">Save &amp; test connection</button>
-              </div>
-            </form>
-
-            <hr class="hairline" />
-
-            <form id="hermes-voice-form" class="stack-md">
-              <div class="options-grid-2">
-                <div class="field-group">
-                  <div class="label-with-unit">
-                    <label for="hermes-voice-select" class="field-label">GPT-Live voice</label>
-                    <span id="hermes-voice-active" class="mono unit-hint">Not checked</span>
-                  </div>
-                  <select id="hermes-voice-select" class="text-input"></select>
-                  <p class="detail-text hint-copy">
-                    Updates <span class="mono">voice.gpt_live.voice</span> on the connected Hermes profile. Applies to all speakers on this profile on the next voice call.
-                  </p>
-                </div>
-              </div>
-
-              <audio id="hermes-voice-preview-audio" class="hidden" controls preload="none"></audio>
-              <p id="hermes-voice-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-              <div class="action-row">
-                <button type="submit" id="hermes-voice-save-btn" class="btn btn-primary">Save voice</button>
-                <button type="button" id="hermes-voice-preview-btn" class="btn btn-secondary">Preview voice</button>
-              </div>
-            </form>
-          </div>
-
-          <!-- Band 3: Independent Timeouts -->
-          <div class="options-band">
-            <div class="band-head">
-              <div class="stack-xs">
-                <h2 class="band-title">Independent timeouts</h2>
-                <p class="detail-text">Control live voice silence and room conversation inactivity windows separately.</p>
-              </div>
-            </div>
-
-            <form id="timeouts-form" class="stack-md">
-              <div class="options-grid-2">
-                <div class="field-group">
-                  <div class="label-with-unit">
-                    <label for="silence-timeout-input" class="field-label">Live voice silence</label>
-                    <span class="mono unit-hint">seconds</span>
-                  </div>
-                  <div class="preset-row" role="group" aria-label="Live voice silence presets">
-                    <button type="button" class="preset-chip mono" data-silence-preset="10">10s</button>
-                    <button type="button" class="preset-chip mono" data-silence-preset="15">15s</button>
-                    <button type="button" class="preset-chip mono" data-silence-preset="30">30s</button>
-                    <button type="button" class="preset-chip mono" data-silence-preset="60">60s</button>
-                  </div>
-                  <div class="custom-timeout-row">
-                    <span class="detail-text custom-timeout-label">Custom (sec)</span>
-                    <input
-                      id="silence-timeout-input"
-                      type="number"
-                      min="1"
-                      step="1"
-                      required
-                      class="text-input mono compact-input"
-                    />
-                  </div>
-                  <p class="detail-text hint-copy">
-                    Closes the live voice connection after silence while keeping the room conversation resumable.
-                  </p>
                 </div>
 
-                <div class="field-group">
-                  <div class="label-with-unit">
-                    <label for="inactivity-timeout-input" class="field-label">Room conversation window</label>
-                    <span id="inactivity-minutes-readout" class="mono unit-hint">30 min</span>
-                  </div>
-                  <div class="preset-row" role="group" aria-label="Room inactivity presets">
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="900">15m</button>
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="1800">30m</button>
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="3600">1h</button>
-                    <button type="button" class="preset-chip mono" data-inactivity-preset="7200">2h</button>
-                  </div>
-                  <div class="custom-timeout-row">
-                    <span class="detail-text custom-timeout-label">Custom (sec)</span>
-                    <input
-                      id="inactivity-timeout-input"
-                      type="number"
-                      min="1"
-                      step="1"
-                      required
-                      class="text-input mono compact-input"
-                    />
-                  </div>
-                  <p class="detail-text hint-copy">
-                    Starts a fresh Hermes conversation on the next normal wake after inactivity.
-                  </p>
-                </div>
-              </div>
-
-              <div class="action-row">
-                <button type="submit" class="btn btn-primary">Save timeouts</button>
-              </div>
-              <p id="timeouts-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-            </form>
-          </div>
-
-          <!-- Band 4: Unpaired Speakers & Discovery -->
-          <div class="options-band">
-            <div class="stack-xs">
-              <h2 class="band-title">Unpaired speakers</h2>
-              <p class="detail-text">Pair newly discovered LAN speakers to a room, or register a simulated speaker for testing.</p>
-            </div>
-            <p id="discovered-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-            <div id="discovered-list" class="options-grid-2"></div>
-            <p id="discovered-empty" class="detail-text">No unpaired speakers on the local network right now.</p>
-
-            <details id="sim-details" class="sim-details">
-              <summary class="sim-summary">Register simulated speaker</summary>
-              <form id="discover-sim-form" class="sim-form-grid sim-form">
-                <div class="field-group">
-                  <label for="sim-device-id" class="field-label">Device ID</label>
-                  <input id="sim-device-id" type="text" required class="text-input mono" placeholder="speaker-hallway" />
-                </div>
-                <div class="field-group">
-                  <label for="sim-device-name" class="field-label">Display name</label>
-                  <input id="sim-device-name" type="text" class="text-input" placeholder="Hallway speaker" />
-                </div>
-                <div class="action-row sim-submit-col">
-                  <button type="submit" class="btn btn-primary">Discover speaker</button>
+                <p id="hermes-settings-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+                <div class="action-row">
+                  <button type="submit" id="hermes-settings-save-btn" class="btn btn-primary">Save &amp; test connection</button>
                 </div>
               </form>
-            </details>
-          </div>
-
-          <!-- Band 5: Wake Word Models -->
-          <div class="options-band">
-            <div class="stack-xs">
-              <h2 class="band-title">Wake word models</h2>
-              <p class="detail-text">Built-in Voice PE wake words plus custom <span class="mono">microWakeWord</span> v2 models pushed to speakers over Wi-Fi without reflashing.</p>
-            </div>
-            <p id="wake-words-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-            <div id="wake-words-list" class="options-grid-2"></div>
-
-            <details id="upload-wake-word-details" class="sim-details">
-              <summary class="sim-summary">Upload custom microWakeWord v2 model (.json + .tflite)</summary>
-              <form id="upload-wake-word-form" class="stack-md sim-form">
-                <div class="options-grid-2">
-                  <div class="field-group">
-                    <label for="ww-manifest-file" class="field-label">Manifest (.json)</label>
-                    <input id="ww-manifest-file" type="file" accept=".json,application/json" required class="text-input" />
-                  </div>
-                  <div class="field-group">
-                    <label for="ww-tflite-file" class="field-label">Model weights (.tflite)</label>
-                    <input id="ww-tflite-file" type="file" accept=".tflite,application/octet-stream" required class="text-input" />
-                  </div>
-                </div>
-                <p class="detail-text hint-copy">Train any custom phrase with <span class="mono">microWakeWord</span> v2 and upload its manifest + quantized <span class="mono">.tflite</span> file here (max 512 KB).</p>
-                <div class="action-row">
-                  <button type="submit" id="upload-wake-word-btn" class="btn btn-primary">Upload wake word</button>
-                </div>
-              </form>
-            </details>
-          </div>
-
-          <!-- Band 6: Household Voices (Local Speaker Recognition) -->
-          <div class="options-band">
-            <div class="band-head">
-              <div class="stack-xs">
-                <h2 class="band-title">Household voices</h2>
-                <p class="detail-text">
-                  Local CPU speaker recognition (<span class="mono">sherpa-onnx</span>) distinguishes household members by voice. Only mathematical voice embeddings are stored (<span class="mono">0600</span>); zero audio is ever saved or sent to the cloud during enrollment.
-                </p>
-              </div>
-              <span id="speaker-model-status" class="status-label mono">Model loads on first sample</span>
-            </div>
-
-            <form id="speaker-settings-form" class="stack-md">
-              <div class="options-grid-2">
-                <div class="field-group">
-                  <label class="checkbox-row">
-                    <input id="speaker-enabled-checkbox" type="checkbox" />
-                    <span>Enable local household speaker recognition</span>
-                  </label>
-                  <label class="checkbox-row">
-                    <input id="speaker-guest-checkbox" type="checkbox" />
-                    <span>Guest access isolation for unrecognized voices</span>
-                  </label>
-                  <p class="detail-text hint-copy">
-                    When Guest access isolation is enabled, unrecognized speakers cannot delegate to Hermes or access household memory/tools. Speaker recognition is an estimate for personalization — never authentication or Approval.
-                  </p>
-                </div>
-
-                <div class="field-group">
-                  <div class="range-row">
-                    <label for="speaker-threshold-input" class="field-label">Match similarity threshold</label>
-                    <output id="speaker-threshold-value" for="speaker-threshold-input" class="mono metric-value">0.60</output>
-                  </div>
-                  <div class="range-wrap">
-                    <input id="speaker-threshold-input" type="range" min="0.30" max="0.95" step="0.05" value="0.60" class="range-input" />
-                  </div>
-                  <p class="detail-text hint-copy">
-                    Higher values are stricter (fewer false matches); lower values tolerate distance or room echo. Start at <span class="mono">0.60</span> and calibrate below.
-                  </p>
-                </div>
-              </div>
-
-              <div class="action-row">
-                <button type="submit" id="speaker-settings-save-btn" class="btn btn-primary">Save voice settings</button>
-              </div>
-            </form>
-
-            <hr class="hairline" />
-
-            <div class="options-grid-2">
-              <div class="field-group">
-                <label for="speaker-capture-source" class="field-label">Enrollment &amp; test microphone</label>
-                <select id="speaker-capture-source" class="text-input">
-                  <option value="browser">Browser microphone (3.5s)</option>
-                </select>
-                <p class="detail-text hint-copy">
-                  Recording directly from a connected Voice PE speaker matches real room acoustics best and keeps audio 100% local on your LAN.
-                </p>
-              </div>
-
-              <div class="field-group">
-                <span class="field-label">Live match calibration</span>
-                <div class="action-row">
-                  <button type="button" id="test-speaker-btn" class="btn btn-secondary">Test voice match (3.5s)</button>
-                </div>
-                <p id="speaker-test-result" class="detail-text mono">Enroll at least one household member, then run a live test to inspect similarity scores and Pi latency.</p>
-              </div>
-            </div>
-
-            <p id="speakers-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
-
-            <div id="speaker-members-list" class="options-grid-2"></div>
-            <p id="speaker-members-empty" class="detail-text">No household members enrolled yet. Add yourself and your partner below, then record 2–3 short natural sentences each.</p>
-
-            <form id="add-member-form" class="sim-form-grid">
-              <div class="field-group">
-                <label for="member-name-input" class="field-label">Household member name</label>
-                <input id="member-name-input" type="text" required class="text-input" placeholder="e.g. Tarkil" />
-              </div>
-              <div class="field-group">
-                <label for="member-profile-input" class="field-label">Hermes profile (optional)</label>
-                <input id="member-profile-input" type="text" class="text-input mono" placeholder="Leave blank for bridge default" />
-              </div>
-              <div class="action-row sim-submit-col">
-                <button type="submit" id="add-member-btn" class="btn btn-primary">Add member</button>
-              </div>
-            </form>
+            </section>
           </div>
         </div>
       </section>

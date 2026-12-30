@@ -183,6 +183,9 @@
     wizardDeviceId: null,
     wizardVerified: false,
     activeScreen: "rooms", // "rooms" | "options"
+    activeOptionsTab: "voice", // "voice" | "speakers" | "wake-words" | "household" | "connection"
+    userPickedOptionsTab: false,
+    lastDiagnostics: null,
     selectedDeviceId: null,
     lastTriggerEl: null,
     drawerDirty: { room: false, volume: false, sensitivity: false, wakeWord: false },
@@ -221,6 +224,19 @@
     roomsScreen: document.getElementById("rooms-screen"),
     optionsScreen: document.getElementById("options-screen"),
     optionsHeading: document.getElementById("options-heading"),
+    optionsSectionCrumb: document.getElementById("options-section-crumb"),
+    optionsTablist: document.getElementById("options-tablist"),
+    optionsTabs: Array.from(document.querySelectorAll("[data-options-tab]")),
+    optionsPanels: Array.from(document.querySelectorAll("[data-options-panel]")),
+    optNavVoiceMeta: document.getElementById("opt-nav-voice-meta"),
+    optNavSpeakersBadge: document.getElementById("opt-nav-speakers-badge"),
+    optNavSpeakersMeta: document.getElementById("opt-nav-speakers-meta"),
+    optNavWwMeta: document.getElementById("opt-nav-ww-meta"),
+    optNavHouseholdMeta: document.getElementById("opt-nav-household-meta"),
+    optNavConnDot: document.getElementById("opt-nav-conn-dot"),
+    optNavConnMeta: document.getElementById("opt-nav-conn-meta"),
+    discoveredCountPill: document.getElementById("discovered-count-pill"),
+    wakeWordsCountPill: document.getElementById("wake-words-count-pill"),
 
     stripCloudSummary: document.getElementById("strip-cloud-summary"),
     checkConnectionsBtn: document.getElementById("check-connections-btn"),
@@ -332,6 +348,7 @@
 
     timeoutsForm: document.getElementById("timeouts-form"),
     silenceTimeoutInput: document.getElementById("silence-timeout-input"),
+    silenceSecondsReadout: document.getElementById("silence-seconds-readout"),
     inactivityTimeoutInput: document.getElementById("inactivity-timeout-input"),
     inactivityMinutesReadout: document.getElementById("inactivity-minutes-readout"),
     timeoutsFeedback: document.getElementById("timeouts-feedback"),
@@ -415,6 +432,9 @@
     els.stripCloudSummary.className = "legend house-cloud-val";
     els.optionsBadge.textContent = "";
     els.optionsBadge.classList.add("hidden");
+    state.lastDiagnostics = null;
+    state.userPickedOptionsTab = false;
+    updateOptionsNavMeta();
     hideAlert(els.globalFeedback);
     hideAlert(els.diagnosticsFeedback);
     hideAlert(els.discoveredFeedback);
@@ -655,6 +675,132 @@
     }
   }
 
+  const OPTIONS_TAB_LABELS = {
+    voice: "VOICE & TIMING",
+    speakers: "SPEAKERS",
+    "wake-words": "WAKE WORDS",
+    household: "HOUSEHOLD VOICES",
+    connection: "CONNECTION",
+  };
+
+  function setActiveOptionsTab(tabId, moveFocus = false, markUserPicked = false) {
+    const valid = Object.prototype.hasOwnProperty.call(OPTIONS_TAB_LABELS, tabId)
+      ? tabId
+      : "voice";
+    const previous = state.activeOptionsTab;
+    state.activeOptionsTab = valid;
+    if (markUserPicked) state.userPickedOptionsTab = true;
+    if (previous === "voice" && valid !== "voice") {
+      stopVoicePreview();
+    }
+
+    for (const tab of els.optionsTabs) {
+      const isSelected = tab.dataset.optionsTab === valid;
+      tab.setAttribute("aria-selected", isSelected ? "true" : "false");
+      tab.tabIndex = isSelected ? 0 : -1;
+      if (isSelected) {
+        if (typeof tab.scrollIntoView === "function") {
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+        if (moveFocus) tab.focus();
+      }
+    }
+    for (const panel of els.optionsPanels) {
+      const isActive = panel.dataset.optionsPanel === valid;
+      panel.classList.toggle("hidden", !isActive);
+    }
+    if (els.optionsSectionCrumb) {
+      els.optionsSectionCrumb.textContent = OPTIONS_TAB_LABELS[valid];
+    }
+  }
+
+  function updateOptionsNavMeta() {
+    if (els.optNavVoiceMeta) {
+      const voiceLabel =
+        typeof state.activeGptLiveVoice === "string"
+          ? state.activeGptLiveVoice
+            ? gptLiveVoiceLabelFor(state.activeGptLiveVoice)
+            : "Default"
+          : "Voice";
+      const sil = formatDurationCompact(state.timeouts.silence_timeout_s);
+      const inact = formatDurationCompact(state.timeouts.room_inactivity_timeout_s);
+      els.optNavVoiceMeta.textContent = `${voiceLabel} · ${sil} / ${inact}`;
+    }
+
+    const unpairedCount = state.discoveredDevices.length;
+    if (els.optNavSpeakersBadge) {
+      if (unpairedCount > 0) {
+        els.optNavSpeakersBadge.textContent = String(unpairedCount);
+        els.optNavSpeakersBadge.classList.remove("hidden");
+      } else {
+        els.optNavSpeakersBadge.textContent = "";
+        els.optNavSpeakersBadge.classList.add("hidden");
+      }
+    }
+    if (els.optNavSpeakersMeta) {
+      els.optNavSpeakersMeta.textContent =
+        unpairedCount === 0
+          ? "All paired"
+          : unpairedCount === 1
+          ? "1 waiting to pair"
+          : `${unpairedCount} waiting to pair`;
+    }
+    if (els.discoveredCountPill) {
+      els.discoveredCountPill.textContent =
+        unpairedCount === 1 ? "1 waiting" : `${unpairedCount} waiting`;
+    }
+
+    const totalWw = state.wakeWords.length;
+    const customWw = state.wakeWords.filter((m) => !m.builtin).length;
+    const builtinWw = totalWw - customWw;
+    if (els.optNavWwMeta) {
+      if (totalWw === 0) {
+        els.optNavWwMeta.textContent = "Built-in models";
+      } else if (customWw > 0) {
+        els.optNavWwMeta.textContent = `${builtinWw} built-in · ${customWw} custom`;
+      } else {
+        els.optNavWwMeta.textContent = `${builtinWw} built-in`;
+      }
+    }
+    if (els.wakeWordsCountPill) {
+      els.wakeWordsCountPill.textContent =
+        totalWw === 0
+          ? "Built-in"
+          : customWw > 0
+          ? `${totalWw} models (${customWw} custom)`
+          : `${totalWw} built-in`;
+    }
+
+    if (els.optNavHouseholdMeta) {
+      const sr = state.speakerRecognition || {};
+      const enabled = Boolean(sr.settings && sr.settings.enabled);
+      const enrolledCount = Array.isArray(sr.members)
+        ? sr.members.filter((m) => m.enrolled).length
+        : 0;
+      els.optNavHouseholdMeta.textContent = `${enabled ? "On" : "Off"} · ${enrolledCount} enrolled`;
+    }
+
+    if (els.optNavConnDot && els.optNavConnMeta) {
+      els.optNavConnDot.classList.remove("dot-ok", "dot-fault");
+      const services = state.lastDiagnostics && state.lastDiagnostics.services;
+      if (!services) {
+        els.optNavConnMeta.textContent = "Not checked";
+      } else {
+        const keys = ["hermes", "gpt_live"].filter((k) => services[k]);
+        const faults = keys.filter((k) => !services[k].ok).length;
+        if (faults === 0 && keys.length > 0) {
+          els.optNavConnDot.classList.add("dot-ok");
+          els.optNavConnMeta.textContent = "Healthy";
+        } else if (faults > 0) {
+          els.optNavConnDot.classList.add("dot-fault");
+          els.optNavConnMeta.textContent = faults === 1 ? "1 fault" : `${faults} faults`;
+        } else {
+          els.optNavConnMeta.textContent = "Not checked";
+        }
+      }
+    }
+  }
+
   function setActiveScreen(screen, moveFocus = true) {
     state.activeScreen = screen === "options" ? "options" : "rooms";
     const isOptions = state.activeScreen === "options";
@@ -665,6 +811,11 @@
     els.optionsBtn.classList.toggle("btn-rail-active", isOptions);
     if (isOptions) {
       els.optionsBtn.setAttribute("aria-current", "page");
+      if (!state.userPickedOptionsTab && state.discoveredDevices.length > 0) {
+        setActiveOptionsTab("speakers", false, false);
+      } else {
+        setActiveOptionsTab(state.activeOptionsTab, false, false);
+      }
     } else {
       els.optionsBtn.removeAttribute("aria-current");
       stopVoicePreview();
@@ -773,21 +924,19 @@
 
   function createDiscoveredCard(dev) {
     const form = document.createElement("form");
-    form.className = "discovered-card";
+    form.className = "discovered-row";
     form.dataset.pairDeviceId = dev.device_id;
 
     const safeInputId = `pair-room-${dev.device_id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     form.innerHTML =
-      `<div class="stack-xs">` +
-      `<h3 class="control-title" data-slot="name"></h3>` +
-      `<p class="detail-text mono" data-slot="meta"></p>` +
+      `<div class="discovered-row-info">` +
+      `<strong class="ww-name" data-slot="name"></strong>` +
+      `<span class="ww-id mono" data-slot="meta"></span>` +
       `</div>` +
-      `<div class="field-group">` +
-      `<label class="field-label" for="${safeInputId}">Assign room</label>` +
-      `<div class="inline-form-row">` +
-      `<input id="${safeInputId}" name="room_id" type="text" class="text-input" placeholder="e.g. Study" />` +
+      `<div class="discovered-row-form">` +
+      `<label class="sr-only" for="${safeInputId}">Assign room</label>` +
+      `<input id="${safeInputId}" name="room_id" type="text" class="text-input" placeholder="Room name, e.g. Study" />` +
       `<button type="submit" class="btn btn-primary">Pair device</button>` +
-      `</div>` +
       `</div>`;
 
     const input = form.querySelector('input[name="room_id"]');
@@ -853,10 +1002,12 @@
         els.discoveredList.insertBefore(form, currentAtIndex || null);
       }
     });
+    updateOptionsNavMeta();
   }
 
   function renderDiagnostics(report) {
     if (!report || !report.services) return;
+    state.lastDiagnostics = report;
     hideAlert(els.diagnosticsFeedback);
     let allOk = true;
     const latParts = [];
@@ -893,6 +1044,7 @@
         els.hermesVoiceActive.textContent = "Unavailable";
       }
     }
+    updateOptionsNavMeta();
   }
 
   function syncPresetHighlights() {
@@ -911,12 +1063,16 @@
     state.timeouts = timeouts;
     if (force || !state.timeoutsDirty.silence) {
       els.silenceTimeoutInput.value = String(timeouts.silence_timeout_s);
+      if (els.silenceSecondsReadout) {
+        els.silenceSecondsReadout.textContent = formatDurationCompact(timeouts.silence_timeout_s);
+      }
     }
     if (force || !state.timeoutsDirty.inactivity) {
       els.inactivityTimeoutInput.value = String(timeouts.room_inactivity_timeout_s);
       els.inactivityMinutesReadout.textContent = formatDurationCompact(timeouts.room_inactivity_timeout_s);
     }
     syncPresetHighlights();
+    updateOptionsNavMeta();
   }
 
   function applyDevicesPayload(devicesList, discoveredList) {
@@ -970,31 +1126,42 @@
     if (els.wakeWordsList) {
       els.wakeWordsList.innerHTML = "";
       for (const m of state.wakeWords) {
-        const card = document.createElement("div");
-        card.className = "ww-card";
+        const row = document.createElement("div");
+        row.className = "ww-row";
         const info = document.createElement("div");
-        info.className = "stack-xs";
-        const title = document.createElement("strong");
+        info.className = "ww-row-info";
+        const title = document.createElement("span");
+        title.className = "ww-name";
         title.textContent = m.wake_word;
-        const meta = document.createElement("span");
-        meta.className = "detail-text mono";
-        meta.textContent = m.builtin
-          ? `${m.id} · Built-in`
-          : `${m.id} · Custom (${Math.round((m.size_bytes || 0) / 1024)} KB)`;
+        const idEl = document.createElement("span");
+        idEl.className = "ww-id mono";
+        idEl.textContent = m.id;
         info.appendChild(title);
-        info.appendChild(meta);
-        card.appendChild(info);
+        info.appendChild(idEl);
+        row.appendChild(info);
+
+        const metaWrap = document.createElement("div");
+        metaWrap.className = "ww-row-meta";
+        const badge = document.createElement("span");
+        badge.className = "status-pill mono";
+        badge.textContent = m.builtin
+          ? "Built-in"
+          : `Custom · ${Math.round((m.size_bytes || 0) / 1024)} KB`;
+        metaWrap.appendChild(badge);
+
         if (!m.builtin) {
           const delBtn = document.createElement("button");
           delBtn.type = "button";
           delBtn.className = "btn btn-quiet";
           delBtn.textContent = "Remove";
           delBtn.dataset.deleteWakeWordId = m.id;
-          card.appendChild(delBtn);
+          metaWrap.appendChild(delBtn);
         }
-        els.wakeWordsList.appendChild(card);
+        row.appendChild(metaWrap);
+        els.wakeWordsList.appendChild(row);
       }
     }
+    updateOptionsNavMeta();
     if (state.selectedDeviceId && !state.drawerDirty.wakeWord) {
       const dev = state.devices.find((d) => d.device_id === state.selectedDeviceId);
       if (dev) populateWakeWordSelect(els.drawerWakeWordSelect, dev.wake_word_id || "hey_hermes");
@@ -1129,6 +1296,7 @@
         ? `Active: ${state.activeGptLiveVoice}`
         : "Active: default";
     }
+    updateOptionsNavMeta();
   }
 
   function syncSpeakerCaptureSources() {
@@ -1176,8 +1344,8 @@
     }
     if (els.speakerModelStatus) {
       els.speakerModelStatus.textContent = snap.model_ready
-        ? "Model ready (local CPU)"
-        : "Downloads ~22 MB model on first sample";
+        ? "Model ready"
+        : "Loads ~22 MB on first sample";
       els.speakerModelStatus.classList.toggle("badge-ok", Boolean(snap.model_ready));
     }
 
@@ -1188,52 +1356,56 @@
     if (els.speakerMembersList) {
       els.speakerMembersList.innerHTML = "";
       for (const m of members) {
-        const card = document.createElement("div");
-        card.className = "discovered-card speaker-member-card";
-        card.dataset.memberId = m.member_id;
+        const row = document.createElement("div");
+        row.className = "member-row speaker-member-card";
+        row.dataset.memberId = m.member_id;
 
-        const header = document.createElement("div");
-        header.className = "diag-top";
+        const info = document.createElement("div");
+        info.className = "member-row-info";
+
+        const head = document.createElement("div");
+        head.className = "member-row-head";
         const title = document.createElement("strong");
-        title.className = "control-title";
+        title.className = "ww-name";
         title.textContent = m.display_name;
         const badge = document.createElement("span");
-        badge.className = `status-label mono ${m.enrolled ? "badge-ok" : ""}`;
+        badge.className = `status-pill mono ${m.enrolled ? "badge-ok" : ""}`;
         badge.textContent =
           m.sample_count === 1
             ? "1 sample"
             : m.sample_count > 1
             ? `${m.sample_count} samples`
             : "Not enrolled";
-        header.appendChild(title);
-        header.appendChild(badge);
-        card.appendChild(header);
+        head.appendChild(title);
+        head.appendChild(badge);
+        info.appendChild(head);
 
-        const meta = document.createElement("p");
-        meta.className = "detail-text mono";
+        const meta = document.createElement("span");
+        meta.className = "ww-id mono";
         meta.textContent = m.hermes_profile
-          ? `id: ${m.member_id} · profile: ${m.hermes_profile}`
-          : `id: ${m.member_id} · bridge default profile`;
-        card.appendChild(meta);
+          ? `${m.member_id} · profile: ${m.hermes_profile}`
+          : `${m.member_id} · default profile`;
+        info.appendChild(meta);
+        row.appendChild(info);
 
         const actions = document.createElement("div");
-        actions.className = "action-row";
+        actions.className = "member-row-actions";
 
         const recBtn = document.createElement("button");
         recBtn.type = "button";
-        recBtn.className = "btn btn-primary";
+        recBtn.className = m.sample_count > 0 ? "btn btn-secondary" : "btn btn-primary";
         recBtn.dataset.enrollMemberId = m.member_id;
         recBtn.disabled = state.speakerCaptureBusy;
-        recBtn.textContent = m.sample_count > 0 ? "Add voice sample (3.5s)" : "Record sample (3.5s)";
+        recBtn.textContent = m.sample_count > 0 ? "Add sample (3.5s)" : "Record sample (3.5s)";
         actions.appendChild(recBtn);
 
         if (m.sample_count > 0) {
           const clrBtn = document.createElement("button");
           clrBtn.type = "button";
-          clrBtn.className = "btn btn-secondary";
+          clrBtn.className = "btn btn-quiet";
           clrBtn.dataset.clearMemberId = m.member_id;
           clrBtn.disabled = state.speakerCaptureBusy;
-          clrBtn.textContent = "Clear samples";
+          clrBtn.textContent = "Clear";
           actions.appendChild(clrBtn);
         }
 
@@ -1245,14 +1417,15 @@
         delBtn.textContent = "Remove";
         actions.appendChild(delBtn);
 
-        card.appendChild(actions);
-        els.speakerMembersList.appendChild(card);
+        row.appendChild(actions);
+        els.speakerMembersList.appendChild(row);
       }
     }
     if (els.testSpeakerBtn) {
       els.testSpeakerBtn.disabled = state.speakerCaptureBusy || !members.some((m) => m.enrolled);
     }
     syncSpeakerCaptureSources();
+    updateOptionsNavMeta();
   }
 
   function bytesToBase64(uint8) {
@@ -1413,6 +1586,11 @@
             strip.className = "eq-metric-val mono tone-fault";
           }
         }
+        if (els.optNavConnDot && els.optNavConnMeta) {
+          els.optNavConnDot.classList.remove("dot-ok");
+          els.optNavConnDot.classList.add("dot-fault");
+          els.optNavConnMeta.textContent = "Check failed";
+        }
       }
     } finally {
       els.checkConnectionsBtn.disabled = false;
@@ -1542,6 +1720,36 @@
     setActiveScreen(state.activeScreen === "options" ? "rooms" : "options", true);
   });
 
+  if (els.optionsTablist) {
+    els.optionsTablist.addEventListener("click", (e) => {
+      const tab = e.target.closest("[data-options-tab]");
+      if (!tab) return;
+      setActiveOptionsTab(tab.dataset.optionsTab, false, true);
+    });
+
+    els.optionsTablist.addEventListener("keydown", (e) => {
+      const tabs = els.optionsTabs;
+      if (!tabs.length) return;
+      const currentIdx = tabs.findIndex((t) => t === document.activeElement);
+      if (currentIdx < 0) return;
+
+      let nextIdx = -1;
+      if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+        nextIdx = (currentIdx + 1) % tabs.length;
+      } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+        nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+      } else if (e.key === "Home") {
+        nextIdx = 0;
+      } else if (e.key === "End") {
+        nextIdx = tabs.length - 1;
+      }
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        setActiveOptionsTab(tabs[nextIdx].dataset.optionsTab, true, true);
+      }
+    });
+  }
+
   els.toggleTokenVis.addEventListener("click", () => {
     const showing = els.tokenInput.type === "text";
     els.tokenInput.type = showing ? "password" : "text";
@@ -1594,6 +1802,7 @@
 
   els.emptySimTrigger.addEventListener("click", () => {
     setActiveScreen("options", false);
+    setActiveOptionsTab("speakers", false, true);
     els.simDetails.open = true;
     els.simDeviceId.focus();
   });
@@ -2462,6 +2671,9 @@
     if (silBtn) {
       els.silenceTimeoutInput.value = silBtn.dataset.silencePreset;
       state.timeoutsDirty.silence = true;
+      if (els.silenceSecondsReadout) {
+        els.silenceSecondsReadout.textContent = formatDurationCompact(els.silenceTimeoutInput.value);
+      }
       syncPresetHighlights();
       return;
     }
@@ -2476,6 +2688,9 @@
 
   els.silenceTimeoutInput.addEventListener("input", () => {
     state.timeoutsDirty.silence = true;
+    if (els.silenceSecondsReadout) {
+      els.silenceSecondsReadout.textContent = formatDurationCompact(els.silenceTimeoutInput.value);
+    }
     syncPresetHighlights();
   });
 
