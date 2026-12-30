@@ -1,0 +1,8 @@
+substitutions:
+  device_name: "hermes-vpe-living-room"
+  friendly_name: "Living Room Voice PE"
+  hermes_bridge_url: !secret hermes_bridge_url
+  api_encryption_key: !secret kitchen_api_encryption_key
+
+packages:
+  hermes_vpe: !include voice-pe-base.yaml
