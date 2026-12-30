@@ -208,10 +208,12 @@ hermes_voice_bridge:
 
 # Disable upstream turn-based voice_assistant wake trigger; hermes_voice_bridge
 # subscribes directly to mww via on_wake_detected above. Also bundle the
-# microWakeWord v2 "Hey Hermes" model right alongside Okay Nabu / Hey Jarvis / Hey Mycroft.
+# microWakeWord v2 "Hey Alfred" and "Hey Hermes" models alongside Okay Nabu / Hey Jarvis / Hey Mycroft.
 micro_wake_word:
   on_wake_word_detected: !remove
   models:
+    - model: https://raw.githubusercontent.com/TaterTotterson/microWakeWords/main/microWakeWordsV3/hey_alfred.json
+      id: hey_alfred
     - model: https://raw.githubusercontent.com/majorminorlabs/hermes-voice/main/wakeword/model/hey_hermes.json
       id: hey_hermes
 

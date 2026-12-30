@@ -167,6 +167,13 @@
     devices: [],
     discoveredDevices: [],
     wakeWords: [],
+    speakerRecognition: {
+      settings: { enabled: false, threshold: 0.6, min_speech_s: 0.8, guest_isolation: false },
+      model_name: "",
+      model_ready: false,
+      members: [],
+    },
+    speakerCaptureBusy: false,
     wizardDeviceId: null,
     wizardVerified: false,
     activeScreen: "rooms", // "rooms" | "options"
@@ -266,6 +273,24 @@
     wwManifestFile: document.getElementById("ww-manifest-file"),
     wwTfliteFile: document.getElementById("ww-tflite-file"),
     uploadWakeWordBtn: document.getElementById("upload-wake-word-btn"),
+
+    speakerModelStatus: document.getElementById("speaker-model-status"),
+    speakerSettingsForm: document.getElementById("speaker-settings-form"),
+    speakerEnabledCheckbox: document.getElementById("speaker-enabled-checkbox"),
+    speakerGuestCheckbox: document.getElementById("speaker-guest-checkbox"),
+    speakerThresholdInput: document.getElementById("speaker-threshold-input"),
+    speakerThresholdValue: document.getElementById("speaker-threshold-value"),
+    speakerSettingsSaveBtn: document.getElementById("speaker-settings-save-btn"),
+    speakerCaptureSource: document.getElementById("speaker-capture-source"),
+    testSpeakerBtn: document.getElementById("test-speaker-btn"),
+    speakerTestResult: document.getElementById("speaker-test-result"),
+    speakersFeedback: document.getElementById("speakers-feedback"),
+    speakerMembersList: document.getElementById("speaker-members-list"),
+    speakerMembersEmpty: document.getElementById("speaker-members-empty"),
+    addMemberForm: document.getElementById("add-member-form"),
+    memberNameInput: document.getElementById("member-name-input"),
+    memberProfileInput: document.getElementById("member-profile-input"),
+    addMemberBtn: document.getElementById("add-member-btn"),
 
     wizardModal: document.getElementById("setup-wizard-modal"),
     wizardDeviceSubtitle: document.getElementById("wizard-device-subtitle"),
@@ -871,18 +896,20 @@
     if (Array.isArray(discoveredList)) state.discoveredDevices = stampDevices(discoveredList);
     renderRooms();
     renderDiscovered();
+    syncSpeakerCaptureSources();
   }
 
   function wakeWordLabelFor(wakeWordId) {
     const found = state.wakeWords.find((w) => w.id === wakeWordId);
     if (found && found.wake_word) return found.wake_word;
     const fallbacks = {
+      hey_alfred: "Hey Alfred",
       hey_hermes: "Hey Hermes",
       okay_nabu: "Okay Nabu",
       hey_jarvis: "Hey Jarvis",
       hey_mycroft: "Hey Mycroft",
     };
-    return fallbacks[wakeWordId] || wakeWordId || "Hey Hermes";
+    return fallbacks[wakeWordId] || wakeWordId || "Hey Alfred";
   }
 
   function populateWakeWordSelect(selectEl, selectedId) {
@@ -890,6 +917,7 @@
     const models = state.wakeWords.length
       ? state.wakeWords
       : [
+          { id: "hey_alfred", wake_word: "Hey Alfred", builtin: true },
           { id: "hey_hermes", wake_word: "Hey Hermes", builtin: true },
           { id: "okay_nabu", wake_word: "Okay Nabu", builtin: true },
           { id: "hey_jarvis", wake_word: "Hey Jarvis", builtin: true },
@@ -1015,6 +1043,223 @@
     }
   }
 
+  function syncSpeakerCaptureSources() {
+    if (!els.speakerCaptureSource) return;
+    const prev = els.speakerCaptureSource.value || "browser";
+    const connected = state.devices.filter((d) => d.connected !== false && d.state !== "offline");
+    els.speakerCaptureSource.innerHTML = "";
+
+    const browserOpt = document.createElement("option");
+    browserOpt.value = "browser";
+    browserOpt.textContent = "Browser microphone (3.5s)";
+    els.speakerCaptureSource.appendChild(browserOpt);
+
+    for (const dev of connected) {
+      const opt = document.createElement("option");
+      opt.value = `device:${dev.device_id}`;
+      const room = dev.room_id || "Unassigned";
+      opt.textContent = `${room} — ${friendlyDeviceLabel(dev)} (local speaker mic)`;
+      els.speakerCaptureSource.appendChild(opt);
+    }
+
+    if ([...els.speakerCaptureSource.options].some((o) => o.value === prev)) {
+      els.speakerCaptureSource.value = prev;
+    } else if (connected.length > 0 && prev === "browser") {
+      // Default to first connected Voice PE when available so room acoustics match.
+      els.speakerCaptureSource.value = `device:${connected[0].device_id}`;
+    }
+  }
+
+  function renderSpeakerRecognition(snap) {
+    if (!snap) return;
+    state.speakerRecognition = snap;
+    const settings = snap.settings || {};
+    if (els.speakerEnabledCheckbox) {
+      els.speakerEnabledCheckbox.checked = Boolean(settings.enabled);
+    }
+    if (els.speakerGuestCheckbox) {
+      els.speakerGuestCheckbox.checked = Boolean(settings.guest_isolation);
+    }
+    if (els.speakerThresholdInput) {
+      const thr = typeof settings.threshold === "number" ? settings.threshold : 0.6;
+      els.speakerThresholdInput.value = thr.toFixed(2);
+      if (els.speakerThresholdValue) els.speakerThresholdValue.textContent = thr.toFixed(2);
+      setRangeFill(els.speakerThresholdInput);
+    }
+    if (els.speakerModelStatus) {
+      els.speakerModelStatus.textContent = snap.model_ready
+        ? "Model ready (local CPU)"
+        : "Downloads ~22 MB model on first sample";
+      els.speakerModelStatus.classList.toggle("badge-ok", Boolean(snap.model_ready));
+    }
+
+    const members = Array.isArray(snap.members) ? snap.members : [];
+    if (els.speakerMembersEmpty) {
+      els.speakerMembersEmpty.classList.toggle("hidden", members.length > 0);
+    }
+    if (els.speakerMembersList) {
+      els.speakerMembersList.innerHTML = "";
+      for (const m of members) {
+        const card = document.createElement("div");
+        card.className = "discovered-card speaker-member-card";
+        card.dataset.memberId = m.member_id;
+
+        const header = document.createElement("div");
+        header.className = "diag-top";
+        const title = document.createElement("strong");
+        title.className = "control-title";
+        title.textContent = m.display_name;
+        const badge = document.createElement("span");
+        badge.className = `status-label mono ${m.enrolled ? "badge-ok" : ""}`;
+        badge.textContent =
+          m.sample_count === 1
+            ? "1 sample"
+            : m.sample_count > 1
+            ? `${m.sample_count} samples`
+            : "Not enrolled";
+        header.appendChild(title);
+        header.appendChild(badge);
+        card.appendChild(header);
+
+        const meta = document.createElement("p");
+        meta.className = "detail-text mono";
+        meta.textContent = m.hermes_profile
+          ? `id: ${m.member_id} · profile: ${m.hermes_profile}`
+          : `id: ${m.member_id} · bridge default profile`;
+        card.appendChild(meta);
+
+        const actions = document.createElement("div");
+        actions.className = "action-row";
+
+        const recBtn = document.createElement("button");
+        recBtn.type = "button";
+        recBtn.className = "btn btn-primary";
+        recBtn.dataset.enrollMemberId = m.member_id;
+        recBtn.disabled = state.speakerCaptureBusy;
+        recBtn.textContent = m.sample_count > 0 ? "Add voice sample (3.5s)" : "Record sample (3.5s)";
+        actions.appendChild(recBtn);
+
+        if (m.sample_count > 0) {
+          const clrBtn = document.createElement("button");
+          clrBtn.type = "button";
+          clrBtn.className = "btn btn-secondary";
+          clrBtn.dataset.clearMemberId = m.member_id;
+          clrBtn.disabled = state.speakerCaptureBusy;
+          clrBtn.textContent = "Clear samples";
+          actions.appendChild(clrBtn);
+        }
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-quiet";
+        delBtn.dataset.deleteMemberId = m.member_id;
+        delBtn.disabled = state.speakerCaptureBusy;
+        delBtn.textContent = "Remove";
+        actions.appendChild(delBtn);
+
+        card.appendChild(actions);
+        els.speakerMembersList.appendChild(card);
+      }
+    }
+    if (els.testSpeakerBtn) {
+      els.testSpeakerBtn.disabled = state.speakerCaptureBusy || !members.some((m) => m.enrolled);
+    }
+    syncSpeakerCaptureSources();
+  }
+
+  function bytesToBase64(uint8) {
+    let binary = "";
+    for (let i = 0; i < uint8.length; i += 0x8000) {
+      binary += String.fromCharCode(...uint8.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  }
+
+  async function recordBrowserPcm16(durationMs = 3500) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Browser microphone API is unavailable (requires HTTPS or localhost). Select a connected Voice PE speaker instead.");
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const targetRate = 16000;
+    const chunks = [];
+    let totalSamples = 0;
+
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const muteGain = ctx.createGain();
+      muteGain.gain.value = 0;
+
+      processor.onaudioprocess = (ev) => {
+        const input = ev.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(input));
+        totalSamples += input.length;
+      };
+
+      source.connect(processor);
+      processor.connect(muteGain);
+      muteGain.connect(ctx.destination);
+
+      await new Promise((resolve) => setTimeout(resolve, durationMs));
+
+      processor.disconnect();
+      source.disconnect();
+      muteGain.disconnect();
+
+      const merged = new Float32Array(totalSamples);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.length;
+      }
+
+      const srcRate = ctx.sampleRate || 48000;
+      const outLen = Math.max(1, Math.round((merged.length * targetRate) / srcRate));
+      const pcm = new Int16Array(outLen);
+      const ratio = merged.length / outLen;
+      for (let i = 0; i < outLen; i++) {
+        const idx = i * ratio;
+        const i0 = Math.floor(idx);
+        const i1 = Math.min(merged.length - 1, i0 + 1);
+        const frac = idx - i0;
+        const sample = merged[i0] * (1 - frac) + merged[i1] * frac;
+        const clamped = Math.max(-1, Math.min(1, sample));
+        pcm[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      }
+      return {
+        pcm16_b64: bytesToBase64(new Uint8Array(pcm.buffer)),
+        sample_rate: targetRate,
+      };
+    } finally {
+      for (const track of stream.getTracks()) track.stop();
+      try {
+        await ctx.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async function buildVoiceCapturePayload(durationMs = 3500) {
+    const src = (els.speakerCaptureSource && els.speakerCaptureSource.value) || "browser";
+    if (src.startsWith("device:")) {
+      return {
+        device_id: src.slice("device:".length),
+        duration_ms: durationMs,
+        sourceLabel: "physical Voice PE speaker",
+      };
+    }
+    const recorded = await recordBrowserPcm16(durationMs);
+    return {
+      ...recorded,
+      sourceLabel: "browser microphone",
+    };
+  }
+
   async function loadOverview() {
     els.refreshAllBtn.disabled = true;
     try {
@@ -1034,6 +1279,7 @@
       renderTimeouts(res.body.timeouts);
       if (res.body.hermes) renderHermesSettings(res.body.hermes);
       if (res.body.wake_words) renderWakeWords(res.body.wake_words);
+      if (res.body.speaker_recognition) renderSpeakerRecognition(res.body.speaker_recognition);
       if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
     } finally {
       els.refreshAllBtn.disabled = false;
@@ -1159,6 +1405,8 @@
           renderHermesSettings(msg.hermes);
         } else if (msg.type === "wake_words_updated" && msg.wake_words) {
           renderWakeWords(msg.wake_words);
+        } else if (msg.type === "speakers_updated" && msg.speaker_recognition) {
+          renderSpeakerRecognition(msg.speaker_recognition);
         } else if (msg.type === "wake_test_detected" && msg.device_id) {
           if (state.wizardDeviceId === msg.device_id) {
             state.wizardVerified = true;
@@ -1542,6 +1790,226 @@
         }
       } finally {
         els.uploadWakeWordBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.speakerThresholdInput) {
+    els.speakerThresholdInput.addEventListener("input", () => {
+      if (els.speakerThresholdValue) {
+        els.speakerThresholdValue.textContent = Number(els.speakerThresholdInput.value).toFixed(2);
+      }
+      setRangeFill(els.speakerThresholdInput);
+    });
+  }
+
+  if (els.speakerSettingsForm) {
+    els.speakerSettingsForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideAlert(els.speakersFeedback);
+      els.speakerSettingsSaveBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/speakers/settings", {
+          method: "POST",
+          body: JSON.stringify({
+            enabled: Boolean(els.speakerEnabledCheckbox.checked),
+            guest_isolation: Boolean(els.speakerGuestCheckbox.checked),
+            threshold: Number.parseFloat(els.speakerThresholdInput.value),
+          }),
+        });
+        if (res.ok && res.body) {
+          renderSpeakerRecognition(res.body.speaker_recognition);
+          showAlert(els.speakersFeedback, "Saved household speaker recognition settings.", "ok");
+        } else if (res.status !== 401) {
+          showAlert(
+            els.speakersFeedback,
+            (res.body && res.body.message) || "Failed to save speaker settings.",
+            "fault"
+          );
+        }
+      } finally {
+        els.speakerSettingsSaveBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.addMemberForm) {
+    els.addMemberForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideAlert(els.speakersFeedback);
+      const displayName = els.memberNameInput.value.trim();
+      const profile = els.memberProfileInput.value.trim();
+      if (!displayName) {
+        showAlert(els.speakersFeedback, "Enter a name for the household member.", "fault");
+        return;
+      }
+      els.addMemberBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/speakers/members", {
+          method: "POST",
+          body: JSON.stringify({
+            display_name: displayName,
+            hermes_profile: profile,
+          }),
+        });
+        if (res.ok && res.body) {
+          els.addMemberForm.reset();
+          renderSpeakerRecognition(res.body.speaker_recognition);
+          showAlert(
+            els.speakersFeedback,
+            `Added '${res.body.member.display_name}'. Record 2–3 natural sentences to enroll their voice.`,
+            "ok"
+          );
+        } else if (res.status !== 401) {
+          showAlert(
+            els.speakersFeedback,
+            (res.body && res.body.message) || "Failed to add household member.",
+            "fault"
+          );
+        }
+      } finally {
+        els.addMemberBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.speakerMembersList) {
+    els.speakerMembersList.addEventListener("click", async (e) => {
+      const enrollBtn = e.target.closest("[data-enroll-member-id]");
+      if (enrollBtn) {
+        const memberId = enrollBtn.dataset.enrollMemberId;
+        hideAlert(els.speakersFeedback);
+        state.speakerCaptureBusy = true;
+        renderSpeakerRecognition(state.speakerRecognition);
+        const src = (els.speakerCaptureSource && els.speakerCaptureSource.value) || "browser";
+        showAlert(
+          els.speakersFeedback,
+          src.startsWith("device:")
+            ? "Listening on your Voice PE speaker for 3.5 seconds — speak naturally after the beep…"
+            : "Recording from your browser microphone for 3.5 seconds — speak a natural sentence now…",
+          "ok"
+        );
+        try {
+          const capture = await buildVoiceCapturePayload(3500);
+          const { sourceLabel, ...bodyPayload } = capture;
+          const res = await apiFetch(
+            `/api/admin/speakers/members/${encodeURIComponent(memberId)}/enroll`,
+            { method: "POST", body: JSON.stringify(bodyPayload) }
+          );
+          if (res.ok && res.body) {
+            renderSpeakerRecognition(res.body.speaker_recognition);
+            showAlert(
+              els.speakersFeedback,
+              `Enrolled voice sample for '${res.body.member.display_name}' via ${sourceLabel} (${res.body.member.sample_count} total · ${res.body.latency_ms} ms). Audio discarded.`,
+              "ok"
+            );
+          } else if (res.status !== 401) {
+            showAlert(
+              els.speakersFeedback,
+              (res.body && res.body.message) || "Enrollment failed.",
+              "fault"
+            );
+          }
+        } catch (err) {
+          showAlert(els.speakersFeedback, err.message || "Voice capture failed.", "fault");
+        } finally {
+          state.speakerCaptureBusy = false;
+          renderSpeakerRecognition(state.speakerRecognition);
+        }
+        return;
+      }
+
+      const clearBtn = e.target.closest("[data-clear-member-id]");
+      if (clearBtn) {
+        const memberId = clearBtn.dataset.clearMemberId;
+        hideAlert(els.speakersFeedback);
+        const res = await apiFetch(
+          `/api/admin/speakers/members/${encodeURIComponent(memberId)}/clear`,
+          { method: "POST", body: JSON.stringify({}) }
+        );
+        if (res.ok && res.body) {
+          renderSpeakerRecognition(res.body.speaker_recognition);
+          showAlert(els.speakersFeedback, `Cleared voice samples for '${res.body.member.display_name}'.`, "ok");
+        } else if (res.status !== 401) {
+          showAlert(
+            els.speakersFeedback,
+            (res.body && res.body.message) || "Failed to clear samples.",
+            "fault"
+          );
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest("[data-delete-member-id]");
+      if (delBtn) {
+        const memberId = delBtn.dataset.deleteMemberId;
+        hideAlert(els.speakersFeedback);
+        const res = await apiFetch(
+          `/api/admin/speakers/members/${encodeURIComponent(memberId)}`,
+          { method: "DELETE" }
+        );
+        if (res.ok && res.body) {
+          renderSpeakerRecognition(res.body.speaker_recognition);
+          showAlert(els.speakersFeedback, `Removed household member '${memberId}'.`, "ok");
+        } else if (res.status !== 401) {
+          showAlert(
+            els.speakersFeedback,
+            (res.body && res.body.message) || "Failed to remove member.",
+            "fault"
+          );
+        }
+      }
+    });
+  }
+
+  if (els.testSpeakerBtn) {
+    els.testSpeakerBtn.addEventListener("click", async () => {
+      hideAlert(els.speakersFeedback);
+      state.speakerCaptureBusy = true;
+      renderSpeakerRecognition(state.speakerRecognition);
+      const src = (els.speakerCaptureSource && els.speakerCaptureSource.value) || "browser";
+      showAlert(
+        els.speakersFeedback,
+        src.startsWith("device:")
+          ? "Testing voice match on your Voice PE speaker for 3.5 seconds — speak after the beep…"
+          : "Testing voice match from your browser microphone for 3.5 seconds — speak now…",
+        "ok"
+      );
+      try {
+        const capture = await buildVoiceCapturePayload(3500);
+        const { sourceLabel, ...bodyPayload } = capture;
+        const res = await apiFetch("/api/admin/speakers/test", {
+          method: "POST",
+          body: JSON.stringify(bodyPayload),
+        });
+        if (res.ok && res.body && res.body.match) {
+          const m = res.body.match;
+          const scoreParts = Object.entries(m.scores || {})
+            .map(([k, v]) => `${k}: ${Number(v).toFixed(2)}`)
+            .join(" · ");
+          const summary = m.matched
+            ? `Matched ${m.display_name} (${Number(m.confidence).toFixed(2)}) in ${m.latency_ms} ms`
+            : `No match (${m.reason}, best ${Number(m.confidence).toFixed(2)}) in ${m.latency_ms} ms`;
+          if (els.speakerTestResult) {
+            els.speakerTestResult.textContent = scoreParts ? `${summary} — ${scoreParts}` : summary;
+          }
+          showAlert(
+            els.speakersFeedback,
+            `${summary} via ${sourceLabel}.${m.guest_access ? " Guest access would activate." : ""}`,
+            m.matched ? "ok" : "fault"
+          );
+        } else if (res.status !== 401) {
+          showAlert(
+            els.speakersFeedback,
+            (res.body && res.body.message) || "Voice test failed.",
+            "fault"
+          );
+        }
+      } catch (err) {
+        showAlert(els.speakersFeedback, err.message || "Voice test failed.", "fault");
+      } finally {
+        state.speakerCaptureBusy = false;
+        renderSpeakerRecognition(state.speakerRecognition);
       }
     });
   }

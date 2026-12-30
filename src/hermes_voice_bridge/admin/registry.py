@@ -13,6 +13,7 @@ from typing import Any, Literal
 from hermes_voice_bridge.admin.store import BridgeStateStore, PersistedDevice
 from hermes_voice_bridge.admin.wake_words import WakeWordLibrary, WakeWordModelInfo
 from hermes_voice_bridge.coordinator.session import RoomTransportSink
+from hermes_voice_bridge.voice.audio import PcmStreamResampler
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,19 @@ DEFAULT_DEVICE_VOLUME = 70
 DEFAULT_WAKE_SENSITIVITY = 0.5
 DEFAULT_WAKE_WORD_ID = "hey_hermes"
 DEFAULT_TELEMETRY_STALE_S = 15.0
+LOCAL_CAPTURE_SAMPLE_RATE = 16000
+MAX_LOCAL_CAPTURE_BYTES = LOCAL_CAPTURE_SAMPLE_RATE * 2 * 10  # 10s mono PCM16 cap in RAM
+
+
+@dataclass
+class _LocalCaptureSession:
+    """Bounded in-RAM local-only capture from a speaker (never forwarded to cloud)."""
+
+    device_id: str
+    done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    buffer: bytearray = field(default_factory=bytearray)
+    resampler: PcmStreamResampler | None = None
+    in_rate: int = LOCAL_CAPTURE_SAMPLE_RATE
 
 AdminEventListener = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -161,6 +175,7 @@ class DeviceRegistry:
         self._hermes_provider: Callable[[], dict[str, Any]] | None = None
         self._devices: dict[str, DeviceRecord] = {}
         self._listeners: list[AdminEventListener] = []
+        self._local_captures: dict[str, _LocalCaptureSession] = {}
 
     @property
     def wake_word_library(self) -> WakeWordLibrary:
@@ -402,6 +417,7 @@ class DeviceRegistry:
         record.state = "offline"
         record.capture_mode = "idle"
         record.bridge_sending_to_cloud = False
+        self.finish_local_capture(device_id)
         await self._notify("device_updated", record)
 
     async def announce_discovered(
@@ -796,6 +812,83 @@ class DeviceRegistry:
         self.persist_state()
         await self._notify("device_updated", record)
         return record, delivered
+
+    async def start_local_capture(
+        self,
+        device_id: str,
+        *,
+        duration_ms: int = 3500,
+    ) -> tuple[bytes, int]:
+        """Capture a short 16 kHz mono PCM16 clip locally from ``device_id`` (zero cloud audio).
+
+        Audio is buffered exclusively in RAM for the duration of the enrollment/test clip
+        and discarded immediately after returning.
+        """
+        record = self._devices.get(device_id)
+        if record is None:
+            raise KeyError(f"Unknown device: {device_id}")
+        if not record.connected or record.sink is None or record.sink.is_closed:
+            raise RuntimeError("Speaker is offline and cannot record a voice sample.")
+        if device_id in self._local_captures:
+            raise RuntimeError("Speaker is already recording a local voice sample.")
+
+        clamped_ms = max(1000, min(8000, int(duration_ms)))
+        session = _LocalCaptureSession(device_id=device_id)
+        self._local_captures[device_id] = session
+        try:
+            delivered = await self._send_device_command(
+                record,
+                "local_capture",
+                {"active": True, "duration_ms": clamped_ms},
+            )
+            if not delivered:
+                raise RuntimeError("Failed to send local capture command to speaker.")
+            try:
+                await asyncio.wait_for(
+                    session.done_event.wait(),
+                    timeout=(clamped_ms / 1000.0) + 4.0,
+                )
+            except TimeoutError:
+                pass
+            return bytes(session.buffer), LOCAL_CAPTURE_SAMPLE_RATE
+        finally:
+            self._local_captures.pop(device_id, None)
+            session.buffer.clear()
+            if record.connected and record.sink is not None and not record.sink.is_closed:
+                await self._send_device_command(record, "local_capture", {"active": False})
+
+    def feed_local_capture_audio(
+        self,
+        device_id: str,
+        pcm_bytes: bytes,
+        *,
+        in_rate: int = LOCAL_CAPTURE_SAMPLE_RATE,
+    ) -> bool:
+        """Intercept inbound speaker PCM16 during local enrollment/test so it never hits cloud."""
+        session = self._local_captures.get(device_id)
+        if session is None:
+            return False
+        if not pcm_bytes:
+            return True
+        if in_rate != LOCAL_CAPTURE_SAMPLE_RATE:
+            if session.resampler is None or session.in_rate != in_rate:
+                session.in_rate = in_rate
+                session.resampler = PcmStreamResampler(in_rate, LOCAL_CAPTURE_SAMPLE_RATE)
+            chunk = session.resampler.resample(pcm_bytes)
+        else:
+            chunk = pcm_bytes
+        remaining = MAX_LOCAL_CAPTURE_BYTES - len(session.buffer)
+        if remaining > 0 and chunk:
+            session.buffer.extend(chunk[:remaining])
+        if len(session.buffer) >= MAX_LOCAL_CAPTURE_BYTES:
+            session.done_event.set()
+        return True
+
+    def finish_local_capture(self, device_id: str) -> None:
+        """Mark an active local-only capture session complete."""
+        session = self._local_captures.get(device_id)
+        if session is not None:
+            session.done_event.set()
 
     async def _send_device_command(
         self,

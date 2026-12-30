@@ -521,6 +521,95 @@
               </form>
             </details>
           </div>
+
+          <!-- Band 6: Household Voices (Local Speaker Recognition) -->
+          <div class="options-band">
+            <div class="band-head">
+              <div class="stack-xs">
+                <h2 class="band-title">Household voices</h2>
+                <p class="detail-text">
+                  Local CPU speaker recognition (<span class="mono">sherpa-onnx</span>) distinguishes household members by voice. Only mathematical voice embeddings are stored (<span class="mono">0600</span>); zero audio is ever saved or sent to the cloud during enrollment.
+                </p>
+              </div>
+              <span id="speaker-model-status" class="status-label mono">Model loads on first sample</span>
+            </div>
+
+            <form id="speaker-settings-form" class="stack-md">
+              <div class="options-grid-2">
+                <div class="field-group">
+                  <label class="checkbox-row">
+                    <input id="speaker-enabled-checkbox" type="checkbox" />
+                    <span>Enable local household speaker recognition</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input id="speaker-guest-checkbox" type="checkbox" />
+                    <span>Guest access isolation for unrecognized voices</span>
+                  </label>
+                  <p class="detail-text hint-copy">
+                    When Guest access isolation is enabled, unrecognized speakers cannot delegate to Hermes or access household memory/tools. Speaker recognition is an estimate for personalization — never authentication or Approval.
+                  </p>
+                </div>
+
+                <div class="field-group">
+                  <div class="range-row">
+                    <label for="speaker-threshold-input" class="field-label">Match similarity threshold</label>
+                    <output id="speaker-threshold-value" for="speaker-threshold-input" class="mono metric-value">0.60</output>
+                  </div>
+                  <div class="range-wrap">
+                    <input id="speaker-threshold-input" type="range" min="0.30" max="0.95" step="0.05" value="0.60" class="range-input" />
+                  </div>
+                  <p class="detail-text hint-copy">
+                    Higher values are stricter (fewer false matches); lower values tolerate distance or room echo. Start at <span class="mono">0.60</span> and calibrate below.
+                  </p>
+                </div>
+              </div>
+
+              <div class="action-row">
+                <button type="submit" id="speaker-settings-save-btn" class="btn btn-primary">Save voice settings</button>
+              </div>
+            </form>
+
+            <hr class="hairline" />
+
+            <div class="options-grid-2">
+              <div class="field-group">
+                <label for="speaker-capture-source" class="field-label">Enrollment &amp; test microphone</label>
+                <select id="speaker-capture-source" class="text-input">
+                  <option value="browser">Browser microphone (3.5s)</option>
+                </select>
+                <p class="detail-text hint-copy">
+                  Recording directly from a connected Voice PE speaker matches real room acoustics best and keeps audio 100% local on your LAN.
+                </p>
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">Live match calibration</span>
+                <div class="action-row">
+                  <button type="button" id="test-speaker-btn" class="btn btn-secondary">Test voice match (3.5s)</button>
+                </div>
+                <p id="speaker-test-result" class="detail-text mono">Enroll at least one household member, then run a live test to inspect similarity scores and Pi latency.</p>
+              </div>
+            </div>
+
+            <p id="speakers-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+
+            <div id="speaker-members-list" class="options-grid-2"></div>
+            <p id="speaker-members-empty" class="detail-text">No household members enrolled yet. Add yourself and your partner below, then record 2–3 short natural sentences each.</p>
+
+            <form id="add-member-form" class="sim-form-grid">
+              <div class="field-group">
+                <label for="member-name-input" class="field-label">Household member name</label>
+                <input id="member-name-input" type="text" required class="text-input" placeholder="e.g. Tarkil" />
+              </div>
+              <div class="field-group">
+                <label for="member-profile-input" class="field-label">Hermes profile (optional)</label>
+                <input id="member-profile-input" type="text" class="text-input mono" placeholder="Leave blank for bridge default" />
+              </div>
+              <div class="action-row sim-submit-col">
+                <button type="submit" id="add-member-btn" class="btn btn-primary">Add member</button>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
     </div>

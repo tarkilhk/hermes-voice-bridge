@@ -66,6 +66,14 @@ class WakeWordModelInfo:
 
 BUILTIN_WAKE_WORDS: tuple[WakeWordModelInfo, ...] = (
     WakeWordModelInfo(
+        model_id="hey_alfred",
+        wake_word="Hey Alfred",
+        builtin=True,
+        probability_cutoff=0.60,
+        sliding_window_size=3,
+        tensor_arena_size=30000,
+    ),
+    WakeWordModelInfo(
         model_id="hey_hermes",
         wake_word="Hey Hermes",
         builtin=True,

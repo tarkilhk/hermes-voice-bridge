@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import html
 import json
 import logging
@@ -142,6 +144,7 @@ def mount_admin_routes(
                 "timeouts": coordinator.get_timeout_settings(),
                 "hermes": coordinator.get_hermes_settings(),
                 "wake_words": registry.wake_word_library.list_models(),
+                "speaker_recognition": coordinator.speaker_matcher.get_public_snapshot(),
                 "diagnostics": diag_payload,
             }
         )
@@ -451,6 +454,173 @@ def mount_admin_routes(
             raise web.HTTPNotFound(text="Wake word model not found")
         return web.Response(body=blob, content_type="application/octet-stream")
 
+    async def _extract_audio_from_payload(
+        payload: dict[str, Any],
+    ) -> tuple[bytes, int]:
+        """Resolve local enrollment/test audio from either browser PCM16 or a paired Voice PE."""
+        device_id = payload.get("device_id")
+        if isinstance(device_id, str) and device_id.strip():
+            raw_dur = payload.get("duration_ms", 3500)
+            if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)):
+                raise ValueError("duration_ms must be a number.")
+            return await registry.start_local_capture(
+                device_id.strip(), duration_ms=int(raw_dur)
+            )
+
+        pcm16_b64 = payload.get("pcm16_b64")
+        if not isinstance(pcm16_b64, str) or not pcm16_b64.strip():
+            raise ValueError("Provide either pcm16_b64 (browser audio) or device_id (speaker capture).")
+        if len(pcm16_b64) > 3_000_000:
+            raise ValueError("Audio payload exceeds maximum allowed size.")
+        try:
+            pcm_bytes = base64.b64decode(pcm16_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("pcm16_b64 is not valid base64.") from exc
+        raw_rate = payload.get("sample_rate", 16000)
+        if isinstance(raw_rate, bool) or not isinstance(raw_rate, int) or not (8000 <= raw_rate <= 48000):
+            raise ValueError("sample_rate must be an integer between 8000 and 48000.")
+        return pcm_bytes, raw_rate
+
+    async def handle_get_speakers(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        return web.json_response(
+            {
+                "ok": True,
+                "speaker_recognition": coordinator.speaker_matcher.get_public_snapshot(),
+            }
+        )
+
+    async def handle_update_speaker_settings(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        enabled = payload.get("enabled")
+        threshold = payload.get("threshold")
+        min_speech_s = payload.get("min_speech_s")
+        guest_isolation = payload.get("guest_isolation")
+
+        if enabled is not None and not isinstance(enabled, bool):
+            return _json_error(400, "invalid_enabled", "enabled must be a boolean.")
+        if guest_isolation is not None and not isinstance(guest_isolation, bool):
+            return _json_error(400, "invalid_guest_isolation", "guest_isolation must be a boolean.")
+        for field_name, val in (("threshold", threshold), ("min_speech_s", min_speech_s)):
+            if val is not None and (
+                isinstance(val, bool) or not isinstance(val, (int, float))
+            ):
+                return _json_error(400, f"invalid_{field_name}", f"{field_name} must be a number.")
+
+        try:
+            coordinator.speaker_matcher.update_settings(
+                enabled=enabled,
+                threshold=float(threshold) if threshold is not None else None,
+                min_speech_s=float(min_speech_s) if min_speech_s is not None else None,
+                guest_isolation=guest_isolation,
+            )
+        except ValueError as exc:
+            return _json_error(400, "invalid_speaker_settings", str(exc))
+
+        snap = coordinator.speaker_matcher.get_public_snapshot()
+        await registry.notify_event("speakers_updated", {"speaker_recognition": snap})
+        return web.json_response({"ok": True, "speaker_recognition": snap})
+
+    async def handle_upsert_speaker_member(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        display_name = payload.get("display_name")
+        member_id = payload.get("member_id")
+        hermes_profile = payload.get("hermes_profile")
+
+        if not isinstance(display_name, str) or not display_name.strip():
+            return _json_error(400, "invalid_display_name", "display_name must be a non-empty string.")
+        if member_id is not None and not isinstance(member_id, str):
+            return _json_error(400, "invalid_member_id", "member_id must be a string.")
+        if hermes_profile is not None and not isinstance(hermes_profile, str):
+            return _json_error(400, "invalid_hermes_profile", "hermes_profile must be a string.")
+
+        try:
+            rec = coordinator.speaker_matcher.upsert_member(
+                display_name=display_name,
+                member_id=member_id,
+                hermes_profile=hermes_profile,
+            )
+        except ValueError as exc:
+            return _json_error(400, "invalid_member", str(exc))
+
+        snap = coordinator.speaker_matcher.get_public_snapshot()
+        await registry.notify_event("speakers_updated", {"speaker_recognition": snap})
+        return web.json_response(
+            {
+                "ok": True,
+                "member": rec.to_public_dict(),
+                "speaker_recognition": snap,
+            },
+            status=201,
+        )
+
+    async def handle_delete_speaker_member(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        member_id = request.match_info["member_id"].strip()
+        deleted = coordinator.speaker_matcher.delete_member(member_id)
+        if not deleted:
+            return _json_error(404, "member_not_found", f"Household member {member_id!r} not found.")
+        snap = coordinator.speaker_matcher.get_public_snapshot()
+        await registry.notify_event("speakers_updated", {"speaker_recognition": snap})
+        return web.json_response({"ok": True, "speaker_recognition": snap})
+
+    async def handle_clear_speaker_member(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        member_id = request.match_info["member_id"].strip()
+        try:
+            rec = coordinator.speaker_matcher.clear_member_samples(member_id)
+        except KeyError:
+            return _json_error(404, "member_not_found", f"Household member {member_id!r} not found.")
+        snap = coordinator.speaker_matcher.get_public_snapshot()
+        await registry.notify_event("speakers_updated", {"speaker_recognition": snap})
+        return web.json_response(
+            {"ok": True, "member": rec.to_public_dict(), "speaker_recognition": snap}
+        )
+
+    async def handle_enroll_speaker_sample(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        member_id = request.match_info["member_id"].strip()
+        payload = await _read_json_object(request)
+        try:
+            pcm_bytes, sample_rate = await _extract_audio_from_payload(payload)
+            rec, latency_ms = await coordinator.speaker_matcher.enroll_sample(
+                member_id, pcm_bytes, sample_rate=sample_rate
+            )
+        except KeyError as exc:
+            return _json_error(404, "not_found", str(exc))
+        except ValueError as exc:
+            return _json_error(400, "invalid_sample", str(exc))
+        except RuntimeError as exc:
+            return _json_error(409, "capture_failed", str(exc))
+        snap = coordinator.speaker_matcher.get_public_snapshot()
+        await registry.notify_event("speakers_updated", {"speaker_recognition": snap})
+        return web.json_response(
+            {
+                "ok": True,
+                "member": rec.to_public_dict(),
+                "latency_ms": round(latency_ms, 1),
+                "speaker_recognition": snap,
+            }
+        )
+
+    async def handle_test_speaker_match(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        try:
+            pcm_bytes, sample_rate = await _extract_audio_from_payload(payload)
+            match = await coordinator.speaker_matcher.identify(
+                pcm_bytes, sample_rate=sample_rate, force=True
+            )
+        except KeyError as exc:
+            return _json_error(404, "not_found", str(exc))
+        except ValueError as exc:
+            return _json_error(400, "invalid_sample", str(exc))
+        except RuntimeError as exc:
+            return _json_error(409, "capture_failed", str(exc))
+        return web.json_response({"ok": True, "match": match.to_public_dict()})
+
     async def handle_diagnostics(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request)
         report = await diag_svc.run_all()
@@ -678,6 +848,16 @@ def mount_admin_routes(
     app.router.add_get(
         "/api/wake-words/{model_id}/model.tflite", handle_download_wake_word_tflite
     )
+    app.router.add_get("/api/admin/speakers", handle_get_speakers)
+    app.router.add_post("/api/admin/speakers/settings", handle_update_speaker_settings)
+    app.router.add_patch("/api/admin/speakers/settings", handle_update_speaker_settings)
+    app.router.add_post("/api/admin/speakers/members", handle_upsert_speaker_member)
+    app.router.add_delete("/api/admin/speakers/members/{member_id}", handle_delete_speaker_member)
+    app.router.add_post("/api/admin/speakers/members/{member_id}/clear", handle_clear_speaker_member)
+    app.router.add_post(
+        "/api/admin/speakers/members/{member_id}/enroll", handle_enroll_speaker_sample
+    )
+    app.router.add_post("/api/admin/speakers/test", handle_test_speaker_match)
     app.router.add_get("/api/admin/diagnostics", handle_diagnostics)
     app.router.add_get("/api/admin/settings/hermes", handle_get_hermes_settings)
     app.router.add_patch("/api/admin/settings/hermes", handle_update_hermes_settings)

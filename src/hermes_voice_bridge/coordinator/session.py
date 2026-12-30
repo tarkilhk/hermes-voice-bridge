@@ -34,6 +34,11 @@ from hermes_voice_bridge.voice.audio import (
     AUDIO_CHANNELS,
     AUDIO_SAMPLE_RATE,
     AUDIO_SAMPLE_WIDTH,
+    PcmStreamResampler,
+)
+from hermes_voice_bridge.voice.speaker_id import (
+    HouseholdSpeakerMatcher,
+    SpeakerMatchResult,
 )
 from hermes_voice_bridge.voice.engine import (
     LiveVoiceConnection,
@@ -521,6 +526,10 @@ class _ActiveCall:
     sink: RoomTransportSink
     pre_connect_buffer: PreConnectAudioBuffer
     accumulator: UtteranceAccumulator
+    speaker_audio_buffer: PreConnectAudioBuffer = field(
+        default_factory=lambda: PreConnectAudioBuffer(max_duration_s=3.0)
+    )
+    last_speaker_match: SpeakerMatchResult | None = None
     call_id: int = 0
     state: RoomCallState = "connecting"
     voice_conn: LiveVoiceConnection | None = None
@@ -654,6 +663,7 @@ class VoiceCoordinator:
         room_provider: RoomSessionProvider | None = None,
         resilience_policy: ResiliencePolicy | None = None,
         device_registry: Any | None = None,
+        speaker_matcher: HouseholdSpeakerMatcher | None = None,
         delegation_settle_s: float = DEFAULT_DELEGATION_SETTLE_S,
         delegation_hold_max_s: float = DEFAULT_DELEGATION_HOLD_MAX_S,
         aside_settle_s: float | None = None,
@@ -668,6 +678,9 @@ class VoiceCoordinator:
         self._policy: ResiliencePolicy = resilience_policy or NullResiliencePolicy()
         self._device_registry: DeviceRegistry = device_registry or DeviceRegistry(
             stale_after_s=config.admin_telemetry_stale_s
+        )
+        self._speaker_matcher: HouseholdSpeakerMatcher = (
+            speaker_matcher or HouseholdSpeakerMatcher()
         )
 
         self._delegation_settle_s = delegation_settle_s
@@ -706,6 +719,10 @@ class VoiceCoordinator:
     @property
     def device_registry(self) -> Any:
         return self._device_registry
+
+    @property
+    def speaker_matcher(self) -> HouseholdSpeakerMatcher:
+        return self._speaker_matcher
 
     def get_hermes_settings(self) -> dict[str, Any]:
         """Return sanitized Hermes gateway settings (never exposes the session token)."""
@@ -1256,6 +1273,9 @@ class VoiceCoordinator:
             return 0
         if sink is not None and call.sink is not sink:
             return 0
+
+        if self._speaker_matcher.is_active:
+            call.speaker_audio_buffer.push(pcm_bytes)
 
         if call.voice_conn is None:
             return call.pre_connect_buffer.push(pcm_bytes)
@@ -1855,6 +1875,68 @@ class VoiceCoordinator:
         if call.session_handle is None or call.closed or self._active_call is not call:
             return
 
+        speaker_match: SpeakerMatchResult | None = None
+        if self._speaker_matcher.is_active:
+            chunks = call.speaker_audio_buffer.drain()
+            pcm_24k = b"".join(chunks)
+            if pcm_24k:
+                resampler = PcmStreamResampler(AUDIO_SAMPLE_RATE, 16000)
+                pcm_16k = resampler.resample(pcm_24k)
+                try:
+                    speaker_match = await self._speaker_matcher.identify(
+                        pcm_16k, sample_rate=16000
+                    )
+                except Exception as exc:
+                    logger.warning("Local speaker recognition failed: %s", exc)
+                    speaker_match = None
+            else:
+                speaker_match = await self._speaker_matcher.identify(b"", sample_rate=16000)
+
+            if call.closed or self._active_call is not call:
+                return
+
+            call.last_speaker_match = speaker_match
+            if speaker_match is not None:
+                await self._device_registry.notify_event(
+                    "speaker_identified",
+                    {
+                        "room_id": call.room_id,
+                        "device_id": call.device_id,
+                        "match": speaker_match.to_public_dict(),
+                    },
+                )
+                if speaker_match.guest_access:
+                    # Guest access isolation: do NOT delegate to Hermes, do NOT access household
+                    # memory or tools. Reply locally via GPT-Live.
+                    call.accumulator.clear_active_delegation()
+                    self._send_voice_text(
+                        call,
+                        "Guest mode is active for an unrecognized voice, so I can't access "
+                        "household tools or personal memory right now. Please ask a household "
+                        "member to speak if you need Hermes.",
+                        channel="speakable",
+                        delegation_id=settled.delegation_id,
+                    )
+                    return
+
+                note = speaker_match.to_voice_context_note()
+                if note:
+                    if speaker_match.matched and speaker_match.hermes_profile:
+                        note = (
+                            f"{note} Preferred member profile: {speaker_match.hermes_profile}."
+                        )
+                    merged_context = (
+                        f"{note}\n{settled.voice_context}" if settled.voice_context else note
+                    )
+                    settled = SettledDelegation(
+                        delegation_id=settled.delegation_id,
+                        utterance_id=settled.utterance_id,
+                        prompt=settled.prompt,
+                        voice_context=merged_context[: self._config.voice_context_max_chars],
+                        fragments=settled.fragments,
+                        held_s=settled.held_s,
+                    )
+
         # Cancel any prior turn stream cleanly before starting the new turn.
         if call.hermes_turn_task is not None and not call.hermes_turn_task.done():
             call.hermes_turn_task.cancel()
@@ -1891,6 +1973,7 @@ class VoiceCoordinator:
                 turn_speech_gen=turn_speech_gen,
                 interrupted=was_interrupted,
                 submitted_event=submitted_event,
+                speaker_match=speaker_match,
             ),
             name=f"hermes-turn-{call.room_id}-{turn_seq}",
         )
@@ -1918,6 +2001,7 @@ class VoiceCoordinator:
         turn_speech_gen: int,
         interrupted: bool,
         submitted_event: asyncio.Event,
+        speaker_match: SpeakerMatchResult | None = None,
     ) -> None:
         ctrl = _CallControlAdapter(self, call)
         accumulated_deltas = ""
@@ -1926,13 +2010,22 @@ class VoiceCoordinator:
 
         try:
             async with self._hermes.subscribe_events(session_id=session_id) as event_queue:
+                prompt_meta: dict[str, Any] = {
+                    "room_id": call.room_id,
+                    "device_id": call.device_id,
+                }
+                if speaker_match is not None and speaker_match.matched:
+                    prompt_meta["speaker_member_id"] = speaker_match.member_id
+                    prompt_meta["speaker_display_name"] = speaker_match.display_name
+                    if speaker_match.hermes_profile:
+                        prompt_meta["speaker_hermes_profile"] = speaker_match.hermes_profile
                 submit_resp = await self._hermes.prompt_submit(
                     session_id,
                     settled.prompt or "Please respond.",
                     surface="voice-live",
                     voice_context=settled.voice_context,
                     interrupted=interrupted,
-                    metadata={"room_id": call.room_id, "device_id": call.device_id},
+                    metadata=prompt_meta,
                 )
                 if not self._matches_call_session(
                     call, session_id, expected_call_id=expected_call_id
@@ -2238,8 +2331,9 @@ class VoiceCoordinator:
         if self._active_call is call:
             self._active_call = None
 
-        # Immediately discard any buffered pre-connect audio.
+        # Immediately discard any buffered pre-connect and speaker recognition audio.
         call.pre_connect_buffer.clear()
+        call.speaker_audio_buffer.clear()
 
         current_task = asyncio.current_task()
         tasks_to_cancel = [

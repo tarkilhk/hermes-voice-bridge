@@ -54,8 +54,9 @@ void HermesVoiceBridge::setup() {
 
   if (this->mic_source_ != nullptr) {
     this->mic_source_->add_data_callback([this](const microphone::AudioCapture &capture) {
-      if (!this->call_active_.load(std::memory_order_relaxed) ||
-          this->muted_.load(std::memory_order_relaxed)) {
+      bool capturing = this->call_active_.load(std::memory_order_relaxed) ||
+                       this->local_capture_mode_.load(std::memory_order_relaxed);
+      if (!capturing || this->muted_.load(std::memory_order_relaxed)) {
         return;
       }
       if (!capture.data.empty() && this->uplink_ring_ != nullptr) {
@@ -471,6 +472,21 @@ void HermesVoiceBridge::loop() {
   if (this->wake_test_mode_ && (now - this->wake_test_started_ms_) >= WAKE_TEST_TIMEOUT_MS) {
     this->wake_test_mode_ = false;
   }
+  if (this->local_capture_mode_.load(std::memory_order_relaxed) &&
+      static_cast<int32_t>(now - this->local_capture_end_ms_) >= 0) {
+    this->local_capture_mode_.store(false, std::memory_order_relaxed);
+    if (!this->call_active_.load(std::memory_order_relaxed) &&
+        this->mic_source_ != nullptr && this->mic_source_->is_running()) {
+      this->mic_source_->stop();
+    }
+    this->pump_uplink_audio_();
+    if (this->uplink_ring_ != nullptr) {
+      this->uplink_ring_->reset();
+    }
+    this->send_json_("{\"type\":\"local_capture_done\"}");
+    this->identify_callbacks_.call();
+    this->send_telemetry_("idle");
+  }
   if (this->ws_connected_.load(std::memory_order_relaxed) &&
       (now - this->last_telemetry_ms_) >= this->telemetry_interval_ms_) {
     this->send_telemetry_();
@@ -543,6 +559,7 @@ void HermesVoiceBridge::report_wake_sensitivity(float sensitivity) {
 
 void HermesVoiceBridge::end_call_local_(bool reset_speaker) {
   this->call_active_.store(false, std::memory_order_relaxed);
+  this->local_capture_mode_.store(false, std::memory_order_relaxed);
   if (this->mic_source_ != nullptr && this->mic_source_->is_running()) {
     this->mic_source_->stop();
   }
@@ -566,8 +583,10 @@ void HermesVoiceBridge::flush_playback_() {
 }
 
 void HermesVoiceBridge::pump_uplink_audio_() {
+  bool capturing = this->call_active_.load(std::memory_order_relaxed) ||
+                   this->local_capture_mode_.load(std::memory_order_relaxed);
   if (!this->ws_connected_.load(std::memory_order_relaxed) ||
-      !this->call_active_.load(std::memory_order_relaxed) ||
+      !capturing ||
       this->muted_.load(std::memory_order_relaxed) ||
       this->uplink_ring_ == nullptr ||
       this->ws_client_ == nullptr) {
@@ -657,7 +676,9 @@ void HermesVoiceBridge::send_telemetry_(const char *capture_mode_override) {
 
   const char *capture_mode = capture_mode_override;
   if (capture_mode == nullptr) {
-    if (this->muted_.load(std::memory_order_relaxed) || !this->call_active_.load(std::memory_order_relaxed)) {
+    if (this->local_capture_mode_.load(std::memory_order_relaxed)) {
+      capture_mode = "local_bridge_only";
+    } else if (this->muted_.load(std::memory_order_relaxed) || !this->call_active_.load(std::memory_order_relaxed)) {
       capture_mode = "idle";
     } else if (this->bridge_state_ == "connecting") {
       capture_mode = "local_buffering";
@@ -743,6 +764,33 @@ void HermesVoiceBridge::handle_inbound_json_(const std::string &raw) {
         this->wake_test_mode_ = active;
         this->wake_test_started_ms_ = millis();
         ESP_LOGI(TAG, "Admin wake_test -> %s", active ? "ON" : "OFF");
+      } else if (std::strcmp(cmd, "local_capture") == 0) {
+        bool active = root["active"] | false;
+        uint32_t dur_ms = std::clamp<uint32_t>(root["duration_ms"] | 3500, 1000, 8000);
+        if (active && !this->muted_.load(std::memory_order_relaxed) &&
+            !this->call_active_.load(std::memory_order_relaxed)) {
+          if (this->uplink_ring_ != nullptr) {
+            this->uplink_ring_->reset();
+          }
+          this->identify_callbacks_.call();
+          this->local_capture_end_ms_ = millis() + dur_ms;
+          this->local_capture_mode_.store(true, std::memory_order_relaxed);
+          if (this->mic_source_ != nullptr && !this->mic_source_->is_running()) {
+            this->mic_source_->start();
+          }
+          this->send_telemetry_("local_bridge_only");
+          ESP_LOGI(TAG, "Started local-only enrollment capture (%u ms)", static_cast<unsigned>(dur_ms));
+        } else {
+          this->local_capture_mode_.store(false, std::memory_order_relaxed);
+          if (!this->call_active_.load(std::memory_order_relaxed) &&
+              this->mic_source_ != nullptr && this->mic_source_->is_running()) {
+            this->mic_source_->stop();
+          }
+          if (this->uplink_ring_ != nullptr) {
+            this->uplink_ring_->reset();
+          }
+          this->send_telemetry_("idle");
+        }
       } else if (std::strcmp(cmd, "set_wake_word") == 0 &&
                  root["wake_word_id"].is<const char *>()) {
         std::string ww_id = root["wake_word_id"].as<const char *>();

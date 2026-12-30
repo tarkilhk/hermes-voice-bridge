@@ -159,6 +159,10 @@ def create_room_app(
             async for msg in ws:
                 current_room_id = _effective_room_id(effective_device_id, room_id) or room_id
                 if msg.type == WSMsgType.BINARY:
+                    if coordinator.device_registry.feed_local_capture_audio(
+                        effective_device_id, msg.data, in_rate=in_rate
+                    ):
+                        continue
                     pcm_24k = in_resampler.resample(msg.data)
                     if pcm_24k:
                         coordinator.push_room_audio(current_room_id, pcm_24k, sink=sink)
@@ -231,6 +235,10 @@ def create_room_app(
                 is_paired = bool(rec is not None and rec.paired)
                 current_room_id = _effective_room_id(device_id, initial_room)
                 if msg.type == WSMsgType.BINARY:
+                    if coordinator.device_registry.feed_local_capture_audio(
+                        device_id, msg.data, in_rate=in_rate
+                    ):
+                        continue
                     if is_paired and current_room_id:
                         pcm_24k = in_resampler.resample(msg.data)
                         if pcm_24k:
@@ -349,6 +357,8 @@ async def _handle_control_frame(
             wake_word=str(payload.get("wake_word") or ""),
             wake_word_id=str(payload.get("wake_word_id") or ""),
         )
+    elif frame_type == "local_capture_done":
+        coordinator.device_registry.finish_local_capture(registered_device_id)
     elif frame_type == "heartbeat":
         await coordinator.device_registry.record_device_telemetry(registered_device_id)
     else:

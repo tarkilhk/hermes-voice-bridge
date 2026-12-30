@@ -33,6 +33,7 @@ from hermes_voice_bridge.coordinator.utterance import (
 from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.transport.room_ws import create_room_app
 from hermes_voice_bridge.voice.engine import GptLiveEngine, VoiceEngine
+from hermes_voice_bridge.voice.speaker_id import HouseholdSpeakerMatcher
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class BridgeServer:
         room_provider: RoomSessionProvider | None = None,
         resilience_policy: ResiliencePolicy | None = None,
         device_registry: DeviceRegistry | None = None,
+        speaker_matcher: HouseholdSpeakerMatcher | None = None,
         admin_auth: AdminAuthManager | None = None,
         admin_diagnostics: AdminDiagnosticsService | None = None,
         delegation_settle_s: float = DEFAULT_DELEGATION_SETTLE_S,
@@ -107,6 +109,15 @@ class BridgeServer:
         )
         self._wake_word_library = WakeWordLibrary(storage_dir=wake_word_dir)
 
+        speakers_path = (
+            Path(config.bridge_state_path).parent / "speakers.json"
+            if config.bridge_state_path
+            else None
+        )
+        self._speaker_matcher = speaker_matcher or HouseholdSpeakerMatcher(
+            storage_path=speakers_path
+        )
+
         self._device_registry = device_registry or DeviceRegistry(
             stale_after_s=config.admin_telemetry_stale_s,
             state_store=self._state_store,
@@ -121,6 +132,7 @@ class BridgeServer:
             room_provider=self._room_provider,
             resilience_policy=self._resilience_policy,
             device_registry=self._device_registry,
+            speaker_matcher=self._speaker_matcher,
             delegation_settle_s=delegation_settle_s,
             delegation_hold_max_s=delegation_hold_max_s,
             aside_settle_s=aside_settle_s,
@@ -151,6 +163,10 @@ class BridgeServer:
     @property
     def device_registry(self) -> DeviceRegistry:
         return self._device_registry
+
+    @property
+    def speaker_matcher(self) -> HouseholdSpeakerMatcher:
+        return self._speaker_matcher
 
     @property
     def app(self) -> web.Application:

@@ -127,7 +127,9 @@ class HermesVoiceBridge : public Component {
   bool playback_done_sent_{true};
   bool wake_test_mode_{false};
   uint32_t wake_test_started_ms_{0};
-  std::string active_wake_word_id_{"hey_hermes"};
+  std::atomic<bool> local_capture_mode_{false};
+  uint32_t local_capture_end_ms_{0};
+  std::string active_wake_word_id_{"hey_alfred"};
   int volume_pct_{70};
   float wake_sensitivity_{0.5f};
   uint32_t last_telemetry_ms_{0};
