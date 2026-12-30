@@ -226,6 +226,19 @@
 
               <hr class="hairline" />
 
+              <form id="wake-word-form" class="inspector-group">
+                <div class="field-group">
+                  <label for="drawer-wake-word-select" class="field-label">Wake word</label>
+                  <select id="drawer-wake-word-select" class="text-input"></select>
+                </div>
+                <div class="action-row">
+                  <button type="submit" class="btn btn-primary">Save wake word</button>
+                  <button type="button" id="run-wake-wizard-btn" class="btn btn-secondary">Test wake word</button>
+                </div>
+              </form>
+
+              <hr class="hairline" />
+
               <form id="sensitivity-form" class="inspector-group">
                 <div class="range-row">
                   <label for="drawer-sensitivity-input" class="field-label">Wake-word sensitivity</label>
@@ -478,8 +491,82 @@
               </form>
             </details>
           </div>
+
+          <!-- Band 5: Wake Word Models -->
+          <div class="options-band">
+            <div class="stack-xs">
+              <h2 class="band-title">Wake word models</h2>
+              <p class="detail-text">Built-in Voice PE wake words plus custom <span class="mono">microWakeWord</span> v2 models pushed to speakers over Wi-Fi without reflashing.</p>
+            </div>
+            <p id="wake-words-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+            <div id="wake-words-list" class="options-grid-2"></div>
+
+            <details id="upload-wake-word-details" class="sim-details">
+              <summary class="sim-summary">Upload custom microWakeWord v2 model (.json + .tflite)</summary>
+              <form id="upload-wake-word-form" class="stack-md sim-form">
+                <div class="options-grid-2">
+                  <div class="field-group">
+                    <label for="ww-manifest-file" class="field-label">Manifest (.json)</label>
+                    <input id="ww-manifest-file" type="file" accept=".json,application/json" required class="text-input" />
+                  </div>
+                  <div class="field-group">
+                    <label for="ww-tflite-file" class="field-label">Model weights (.tflite)</label>
+                    <input id="ww-tflite-file" type="file" accept=".tflite,application/octet-stream" required class="text-input" />
+                  </div>
+                </div>
+                <p class="detail-text hint-copy">Train any custom phrase with <span class="mono">microWakeWord</span> v2 and upload its manifest + quantized <span class="mono">.tflite</span> file here (max 512 KB).</p>
+                <div class="action-row">
+                  <button type="submit" id="upload-wake-word-btn" class="btn btn-primary">Upload wake word</button>
+                </div>
+              </form>
+            </details>
+          </div>
         </div>
       </section>
+    </div>
+  </div>
+
+  <!-- Guided Speaker Setup Modal (#18) -->
+  <div id="setup-wizard-modal" class="wizard-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
+    <div class="wizard-card">
+      <div class="wizard-head">
+        <div class="stack-xs">
+          <p class="legend">SPEAKER SETUP</p>
+          <h2 id="wizard-title" class="pane-title">Voice speaker setup</h2>
+          <p id="wizard-device-subtitle" class="detail-text mono"></p>
+        </div>
+        <button type="button" id="wizard-skip-btn" class="btn btn-quiet">Skip</button>
+      </div>
+
+      <div class="wizard-body">
+        <div id="wizard-emblem" class="wizard-emblem" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="64" height="64">
+            <rect x="8" y="8" width="48" height="48" rx="14" fill="none" stroke="currentColor" stroke-width="2.5" />
+            <circle cx="32" cy="32" r="14" fill="none" stroke="currentColor" stroke-width="2.5" class="wizard-ring" />
+            <circle cx="32" cy="32" r="4" fill="currentColor" />
+          </svg>
+        </div>
+
+        <h3 id="wizard-prompt" class="wizard-prompt">Say 'Hey Hermes' to wake the device up</h3>
+        <p id="wizard-subtext" class="detail-text">Setup will continue once the device hears you.</p>
+        <p id="wizard-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+
+        <div id="wizard-ww-picker" class="wizard-ww-picker hidden">
+          <label for="wizard-ww-select" class="field-label">Choose wake word</label>
+          <div class="inline-form-row">
+            <select id="wizard-ww-select" class="text-input"></select>
+            <button type="button" id="wizard-ww-apply-btn" class="btn btn-primary">Apply</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="wizard-foot">
+        <div class="action-row">
+          <button type="button" id="wizard-change-ww-btn" class="btn btn-quiet">Change wake word</button>
+          <button type="button" id="wizard-identify-btn" class="btn btn-secondary">Beep &amp; flash</button>
+        </div>
+        <button type="button" id="wizard-done-btn" class="btn btn-primary">Done</button>
+      </div>
     </div>
   </div>
 

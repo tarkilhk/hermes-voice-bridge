@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from hermes_voice_bridge.admin.store import BridgeStateStore, PersistedDevice
+from hermes_voice_bridge.admin.wake_words import WakeWordLibrary, WakeWordModelInfo
 from hermes_voice_bridge.coordinator.session import RoomTransportSink
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ STATE_DESCRIPTIONS: dict[DeviceState, str] = {
 
 DEFAULT_DEVICE_VOLUME = 70
 DEFAULT_WAKE_SENSITIVITY = 0.5
+DEFAULT_WAKE_WORD_ID = "hey_hermes"
 DEFAULT_TELEMETRY_STALE_S = 15.0
 
 AdminEventListener = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -65,6 +67,9 @@ class DeviceRecord:
     bridge_sending_to_cloud: bool = False
     volume: int = DEFAULT_DEVICE_VOLUME
     wake_sensitivity: float = DEFAULT_WAKE_SENSITIVITY
+    wake_word_id: str = DEFAULT_WAKE_WORD_ID
+    available_wake_words: list[dict[str, str]] = field(default_factory=list)
+    wake_test_active: bool = False
     muted: bool = False
     last_report_at: float | None = None
     last_cloud_audio_at: float | None = None
@@ -125,6 +130,9 @@ class DeviceRecord:
             "cloud_mic_label": CLOUD_MIC_LABELS[cloud_state],
             "volume": self.volume,
             "wake_sensitivity": round(self.wake_sensitivity, 2),
+            "wake_word_id": self.wake_word_id,
+            "available_wake_words": list(self.available_wake_words),
+            "wake_test_active": self.wake_test_active,
             "muted": self.muted,
             "report_age_s": report_age_s,
             "stale_after_s": stale_after_s,
@@ -141,16 +149,22 @@ class DeviceRegistry:
         stale_after_s: float = DEFAULT_TELEMETRY_STALE_S,
         clock: Callable[[], float] = time.monotonic,
         state_store: BridgeStateStore | None = None,
+        wake_word_library: WakeWordLibrary | None = None,
     ) -> None:
         if stale_after_s <= 0:
             raise ValueError(f"stale_after_s must be positive, got {stale_after_s}")
         self._stale_after_s = float(stale_after_s)
         self._clock = clock
         self._state_store = state_store
+        self._wake_word_library = wake_word_library or WakeWordLibrary()
         self._timeouts_provider: Callable[[], dict[str, float]] | None = None
         self._hermes_provider: Callable[[], dict[str, Any]] | None = None
         self._devices: dict[str, DeviceRecord] = {}
         self._listeners: list[AdminEventListener] = []
+
+    @property
+    def wake_word_library(self) -> WakeWordLibrary:
+        return self._wake_word_library
 
     def bind_timeouts_provider(self, provider: Callable[[], dict[str, float]]) -> None:
         """Bind a callback supplying current timeout settings for state persistence."""
@@ -182,6 +196,7 @@ class DeviceRegistry:
                 bridge_sending_to_cloud=False,
                 volume=item.volume,
                 wake_sensitivity=item.wake_sensitivity,
+                wake_word_id=item.wake_word_id or DEFAULT_WAKE_WORD_ID,
                 last_report_at=None,
                 sink=None,
             )
@@ -208,6 +223,7 @@ class DeviceRegistry:
                 "paired": rec.paired,
                 "volume": rec.volume,
                 "wake_sensitivity": rec.wake_sensitivity,
+                "wake_word_id": rec.wake_word_id,
             }
             for dev_id, rec in self._devices.items()
         }
@@ -360,6 +376,13 @@ class DeviceRegistry:
                     "set_wake_sensitivity",
                     {"wake_sensitivity": round(record.wake_sensitivity, 2)},
                 )
+                model_info = self._wake_word_library.get_model(record.wake_word_id)
+                ww_params = (
+                    model_info.to_device_command_params()
+                    if model_info is not None
+                    else {"wake_word_id": record.wake_word_id}
+                )
+                await self._send_device_command(record, "set_wake_word", ww_params)
 
         await self._notify("device_updated", record)
         return record
@@ -469,6 +492,8 @@ class DeviceRegistry:
         capture_mode: str | None = None,
         volume: int | None = None,
         wake_sensitivity: float | None = None,
+        wake_word_id: str | None = None,
+        available_wake_words: list[dict[str, str]] | None = None,
         muted: bool | None = None,
         missing_report: bool = False,
     ) -> DeviceRecord | None:
@@ -512,6 +537,18 @@ class DeviceRegistry:
             and 0.0 <= float(wake_sensitivity) <= 1.0
         ):
             record.wake_sensitivity = round(float(wake_sensitivity), 2)
+        if isinstance(wake_word_id, str) and wake_word_id.strip():
+            record.wake_word_id = wake_word_id.strip()
+        if isinstance(available_wake_words, list):
+            cleaned_models: list[dict[str, str]] = []
+            for item in available_wake_words:
+                if isinstance(item, dict):
+                    mid = str(item.get("id") or "").strip()
+                    label = str(item.get("wake_word") or mid).strip()
+                    if mid:
+                        cleaned_models.append({"id": mid, "wake_word": label})
+            if cleaned_models:
+                record.available_wake_words = cleaned_models
         if isinstance(muted, bool):
             record.muted = muted
             if muted and not record.bridge_sending_to_cloud:
@@ -647,6 +684,80 @@ class DeviceRegistry:
         self.persist_state()
         await self._notify("device_updated", record)
         return record, delivered
+
+    async def identify_device(self, device_id: str) -> tuple[DeviceRecord, bool]:
+        """Trigger an audible chime + LED flash on ONLY ``device_id``."""
+        record = self._devices.get(device_id)
+        if record is None:
+            raise KeyError(f"Unknown device: {device_id}")
+        if not record.connected or record.sink is None or record.sink.is_closed:
+            return record, False
+        delivered = await self._send_device_command(record, "identify", {})
+        return record, delivered
+
+    async def set_wake_word(
+        self,
+        device_id: str,
+        wake_word_id: str,
+        *,
+        model_info: WakeWordModelInfo | None = None,
+    ) -> tuple[DeviceRecord, bool]:
+        """Switch ONLY ``device_id`` to ``wake_word_id`` (built-in or bridge-hosted custom model)."""
+        record = self._devices.get(device_id)
+        if record is None:
+            raise KeyError(f"Unknown device: {device_id}")
+        cleaned = wake_word_id.strip()
+        if not cleaned:
+            raise ValueError("wake_word_id must be non-empty")
+        resolved = model_info or self._wake_word_library.get_model(cleaned)
+        if resolved is None:
+            raise ValueError(f"Unknown wake word model: {cleaned!r}")
+        record.wake_word_id = resolved.model_id
+        params = resolved.to_device_command_params()
+        delivered = await self._send_device_command(record, "set_wake_word", params)
+        if delivered:
+            record.pending_sync_commands.pop("set_wake_word", None)
+        else:
+            record.pending_sync_commands["set_wake_word"] = params
+        self.persist_state()
+        await self._notify("device_updated", record)
+        return record, delivered
+
+    async def set_wake_test_mode(self, device_id: str, active: bool) -> tuple[DeviceRecord, bool]:
+        """Enable/disable onboarding wake-word verification mode on ``device_id``."""
+        record = self._devices.get(device_id)
+        if record is None:
+            raise KeyError(f"Unknown device: {device_id}")
+        record.wake_test_active = bool(active)
+        delivered = await self._send_device_command(
+            record, "wake_test", {"active": bool(active)}
+        )
+        await self._notify("device_updated", record)
+        return record, delivered
+
+    async def record_wake_test_detected(
+        self,
+        device_id: str,
+        *,
+        wake_word: str = "",
+        wake_word_id: str = "",
+    ) -> DeviceRecord | None:
+        """Broadcast live onboarding wake-word verification without opening a cloud voice call."""
+        record = self._devices.get(device_id)
+        if record is None:
+            return None
+        record.wake_test_active = False
+        record.last_report_at = self._clock()
+        await self.notify_event(
+            "wake_test_detected",
+            {
+                "device_id": device_id,
+                "wake_word": wake_word or record.wake_word_id,
+                "wake_word_id": wake_word_id or record.wake_word_id,
+            },
+        )
+        await self._notify("device_updated", record)
+        return record
 
     async def play_test_audio(self, device_id: str) -> tuple[DeviceRecord, bool]:
         record = self._devices.get(device_id)

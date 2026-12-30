@@ -338,8 +338,16 @@ async def _handle_control_frame(
             capture_mode=payload.get("capture_mode"),
             volume=payload.get("volume"),
             wake_sensitivity=payload.get("wake_sensitivity"),
+            wake_word_id=payload.get("wake_word_id"),
+            available_wake_words=payload.get("available_wake_words"),
             muted=muted_raw if isinstance(muted_raw, bool) else None,
             missing_report=bool(payload.get("missing_report", False)),
+        )
+    elif frame_type == "wake_test_detected":
+        await coordinator.device_registry.record_wake_test_detected(
+            registered_device_id,
+            wake_word=str(payload.get("wake_word") or ""),
+            wake_word_id=str(payload.get("wake_word_id") or ""),
         )
     elif frame_type == "heartbeat":
         await coordinator.device_registry.record_device_telemetry(registered_device_id)

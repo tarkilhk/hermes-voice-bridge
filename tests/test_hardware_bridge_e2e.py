@@ -558,4 +558,165 @@ async def test_in_ui_hermes_settings_live_update_and_restart_persistence(tmp_pat
                     assert overview["diagnostics"]["services"]["gpt_live"]["ok"] is True
 
 
+@pytest.mark.asyncio
+async def test_onboarding_identify_wake_test_and_custom_wake_word_library(tmp_path: Path) -> None:
+    import base64
+
+    state_file = tmp_path / "state.json"
+    headers = {"Authorization": "Bearer admin-secret-123"}
+    engine = _HardwareStubEngine()
+
+    async with FakeHermesServer(token="test-token") as hermes:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes.base_url,
+            hermes_session_token="test-token",
+            bridge_host="127.0.0.1",
+            admin_token="admin-secret-123",
+            bridge_state_path=str(state_file),
+        )
+        async with BridgeServer(cfg, port=0, voice_engine=engine) as server:
+            async with aiohttp.ClientSession() as session:
+                ws_url = (
+                    server.base_url.replace("http://", "ws://", 1)
+                    + "/ws/device/vpe-lr?name=Living%20Room%20VPE"
+                )
+                admin_ws_url = (
+                    server.base_url.replace("http://", "ws://", 1) + "/ws/admin"
+                )
+                async with (
+                    session.ws_connect(ws_url) as dev_ws,
+                    session.ws_connect(admin_ws_url, headers=headers) as admin_ws,
+                ):
+                    # Drain initial snapshot on admin WS.
+                    snap = await admin_ws.receive_json(timeout=2.0)
+                    assert snap["type"] == "snapshot"
+
+                    # Pair with Hey Hermes wake word.
+                    async with session.post(
+                        f"{server.base_url}/api/admin/devices/vpe-lr/pair",
+                        headers=headers,
+                        json={"room_id": "living-room", "wake_word_id": "hey_hermes"},
+                    ) as resp:
+                        assert resp.status == 200
+                        body = await resp.json()
+                        assert body["device"]["wake_word_id"] == "hey_hermes"
+
+                    # Trigger identify (beep + LED flash) and wake-test mode.
+                    async with session.post(
+                        f"{server.base_url}/api/admin/devices/vpe-lr/identify",
+                        headers=headers,
+                        json={},
+                    ) as resp:
+                        assert resp.status == 200
+                        assert (await resp.json())["delivered"] is True
+
+                    async with session.post(
+                        f"{server.base_url}/api/admin/devices/vpe-lr/wake-test/start",
+                        headers=headers,
+                        json={},
+                    ) as resp:
+                        assert resp.status == 200
+                        assert (await resp.json())["device"]["wake_test_active"] is True
+
+                    # Device receives pair, set_wake_word, identify, and wake_test commands.
+                    seen_cmds: list[str] = []
+                    for _ in range(10):
+                        msg = await dev_ws.receive_json(timeout=1.0)
+                        if msg.get("type") == "admin_command":
+                            seen_cmds.append(msg["command"])
+                            if len(seen_cmds) >= 4:
+                                break
+                    assert "set_wake_word" in seen_cmds
+                    assert "identify" in seen_cmds
+                    assert "wake_test" in seen_cmds
+
+                    # Device reports wake_test_detected -> broadcast on /ws/admin without opening GPT-Live.
+                    await dev_ws.send_json(
+                        {
+                            "type": "wake_test_detected",
+                            "wake_word": "Hey Hermes",
+                            "wake_word_id": "hey_hermes",
+                        }
+                    )
+                    heard_event = None
+                    for _ in range(10):
+                        msg = await admin_ws.receive_json(timeout=1.0)
+                        if msg.get("type") == "wake_test_detected":
+                            heard_event = msg
+                            break
+                    assert heard_event is not None
+                    assert heard_event["device_id"] == "vpe-lr"
+                    assert heard_event["wake_word"] == "Hey Hermes"
+                    assert len(engine.connections) == 0
+
+                    # Upload a custom microWakeWord v2 model (.json + valid TFL3 header).
+                    fake_tflite = b"\x20\x00\x00\x00TFL3" + (b"\x00" * 64)
+                    manifest = {
+                        "type": "micro",
+                        "version": 2,
+                        "wake_word": "Yo Ari",
+                        "micro": {
+                            "probability_cutoff": 0.91,
+                            "sliding_window_size": 5,
+                            "tensor_arena_size": 30000,
+                        },
+                    }
+                    # Reject invalid TFLite bytes.
+                    async with session.post(
+                        f"{server.base_url}/api/admin/wake-words",
+                        headers=headers,
+                        json={
+                            "manifest": manifest,
+                            "tflite_b64": base64.b64encode(b"not-a-tflite-file!!").decode(),
+                        },
+                    ) as bad_resp:
+                        assert bad_resp.status == 400
+
+                    # Upload valid custom model.
+                    async with session.post(
+                        f"{server.base_url}/api/admin/wake-words",
+                        headers=headers,
+                        json={
+                            "manifest": manifest,
+                            "tflite_b64": base64.b64encode(fake_tflite).decode(),
+                        },
+                    ) as up_resp:
+                        assert up_resp.status == 201
+                        up_data = await up_resp.json()
+                        assert up_data["model"]["id"] == "yo_ari"
+                        assert up_data["model"]["model_url"] == "/api/wake-words/yo_ari/model.tflite"
+
+                    # Download endpoint serves exact TFLite weights for ESP32 HTTP client.
+                    async with session.get(
+                        f"{server.base_url}/api/wake-words/yo_ari/model.tflite"
+                    ) as dl_resp:
+                        assert dl_resp.status == 200
+                        assert await dl_resp.read() == fake_tflite
+
+                    # Switch speaker to the custom wake word and verify command payload.
+                    async with session.post(
+                        f"{server.base_url}/api/admin/devices/vpe-lr/wake-word",
+                        headers=headers,
+                        json={"wake_word_id": "yo_ari"},
+                    ) as sw_resp:
+                        assert sw_resp.status == 200
+                    sw_cmd = await dev_ws.receive_json(timeout=1.0)
+                    assert sw_cmd["command"] == "set_wake_word"
+                    assert sw_cmd["wake_word_id"] == "yo_ari"
+                    assert sw_cmd["model_url"] == "/api/wake-words/yo_ari/model.tflite"
+                    assert sw_cmd["tensor_arena_size"] == 30000
+
+        # Restart bridge and confirm custom wake word + device wake_word_id persist.
+        async with BridgeServer(cfg, port=0, voice_engine=_HardwareStubEngine()) as server2:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{server2.base_url}/api/admin/overview?diagnostics=0", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    ov = await resp.json()
+                    assert any(w["id"] == "yo_ari" for w in ov["wake_words"])
+                    assert ov["devices"][0]["wake_word_id"] == "yo_ari"
+
+
+
 

@@ -31,6 +31,7 @@ class PersistedDevice:
     paired: bool
     volume: int
     wake_sensitivity: float
+    wake_word_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +162,11 @@ class BridgeStateStore:
                 else:
                     wake_sensitivity = 0.5
 
+                raw_ww = item.get("wake_word_id")
+                wake_word_id = (
+                    raw_ww.strip() if isinstance(raw_ww, str) and raw_ww.strip() else None
+                )
+
                 devices[cleaned_id] = PersistedDevice(
                     device_id=cleaned_id,
                     display_name=display_name.strip(),
@@ -168,6 +174,7 @@ class BridgeStateStore:
                     paired=paired,
                     volume=volume,
                     wake_sensitivity=wake_sensitivity,
+                    wake_word_id=wake_word_id,
                 )
 
         silence_timeout_s: float | None = None
@@ -241,6 +248,7 @@ class BridgeStateStore:
                 "paired": True,
                 "volume": int(item.get("volume", 70)),
                 "wake_sensitivity": round(float(item.get("wake_sensitivity", 0.5)), 2),
+                "wake_word_id": item.get("wake_word_id") or None,
             }
 
         payload: dict[str, Any] = {

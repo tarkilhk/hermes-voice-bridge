@@ -166,10 +166,13 @@
     feedState: "connecting",
     devices: [],
     discoveredDevices: [],
+    wakeWords: [],
+    wizardDeviceId: null,
+    wizardVerified: false,
     activeScreen: "rooms", // "rooms" | "options"
     selectedDeviceId: null,
     lastTriggerEl: null,
-    drawerDirty: { room: false, volume: false, sensitivity: false },
+    drawerDirty: { room: false, volume: false, sensitivity: false, wakeWord: false },
     discoveredDrafts: new Map(),
     timeoutsDirty: { silence: false, inactivity: false },
     timeouts: {
@@ -251,8 +254,32 @@
     drawerVolumeInput: document.getElementById("drawer-volume-input"),
     drawerVolumeValue: document.getElementById("drawer-volume-value"),
     playTestAudioBtn: document.getElementById("play-test-audio-btn"),
+    wakeWordForm: document.getElementById("wake-word-form"),
+    drawerWakeWordSelect: document.getElementById("drawer-wake-word-select"),
+    runWakeWizardBtn: document.getElementById("run-wake-wizard-btn"),
     sensitivityForm: document.getElementById("sensitivity-form"),
     drawerSensitivityInput: document.getElementById("drawer-sensitivity-input"),
+
+    wakeWordsList: document.getElementById("wake-words-list"),
+    wakeWordsFeedback: document.getElementById("wake-words-feedback"),
+    uploadWakeWordForm: document.getElementById("upload-wake-word-form"),
+    wwManifestFile: document.getElementById("ww-manifest-file"),
+    wwTfliteFile: document.getElementById("ww-tflite-file"),
+    uploadWakeWordBtn: document.getElementById("upload-wake-word-btn"),
+
+    wizardModal: document.getElementById("setup-wizard-modal"),
+    wizardDeviceSubtitle: document.getElementById("wizard-device-subtitle"),
+    wizardSkipBtn: document.getElementById("wizard-skip-btn"),
+    wizardEmblem: document.getElementById("wizard-emblem"),
+    wizardPrompt: document.getElementById("wizard-prompt"),
+    wizardSubtext: document.getElementById("wizard-subtext"),
+    wizardFeedback: document.getElementById("wizard-feedback"),
+    wizardWwPicker: document.getElementById("wizard-ww-picker"),
+    wizardWwSelect: document.getElementById("wizard-ww-select"),
+    wizardWwApplyBtn: document.getElementById("wizard-ww-apply-btn"),
+    wizardChangeWwBtn: document.getElementById("wizard-change-ww-btn"),
+    wizardIdentifyBtn: document.getElementById("wizard-identify-btn"),
+    wizardDoneBtn: document.getElementById("wizard-done-btn"),
     drawerSensitivityValue: document.getElementById("drawer-sensitivity-value"),
 
     discoveredFeedback: document.getElementById("discovered-feedback"),
@@ -619,7 +646,7 @@
     setActiveScreen("rooms", false);
     state.selectedDeviceId = deviceId;
     state.lastTriggerEl = triggerEl;
-    state.drawerDirty = { room: false, volume: false, sensitivity: false };
+    state.drawerDirty = { room: false, volume: false, sensitivity: false, wakeWord: false };
     hideAlert(els.drawerFeedback);
     els.workbenchMain.classList.add("split-open");
     els.inspector.classList.remove("hidden");
@@ -653,6 +680,7 @@
     const isOffline = dev.connected === false || dev.state === "offline";
     els.drawerOfflineNote.classList.toggle("hidden", !isOffline);
     els.playTestAudioBtn.disabled = isOffline;
+    if (els.runWakeWizardBtn) els.runWakeWizardBtn.disabled = isOffline;
 
     if (force || !state.drawerDirty.room) {
       els.drawerRoomInput.value = dev.room_id || "";
@@ -661,6 +689,9 @@
       els.drawerVolumeInput.value = String(dev.volume ?? 70);
       els.drawerVolumeValue.textContent = `${els.drawerVolumeInput.value}%`;
       setRangeFill(els.drawerVolumeInput);
+    }
+    if (force || !state.drawerDirty.wakeWord) {
+      populateWakeWordSelect(els.drawerWakeWordSelect, dev.wake_word_id || "hey_hermes");
     }
     if (force || !state.drawerDirty.sensitivity) {
       const sVal = typeof dev.wake_sensitivity === "number" ? dev.wake_sensitivity : 0.5;
@@ -675,7 +706,7 @@
     const returnDeviceId = state.selectedDeviceId;
     state.selectedDeviceId = null;
     state.lastTriggerEl = null;
-    state.drawerDirty = { room: false, volume: false, sensitivity: false };
+    state.drawerDirty = { room: false, volume: false, sensitivity: false, wakeWord: false };
     els.workbenchMain.classList.remove("split-open");
     els.inspector.classList.add("hidden");
     renderRooms();
@@ -842,6 +873,130 @@
     renderDiscovered();
   }
 
+  function wakeWordLabelFor(wakeWordId) {
+    const found = state.wakeWords.find((w) => w.id === wakeWordId);
+    if (found && found.wake_word) return found.wake_word;
+    const fallbacks = {
+      hey_hermes: "Hey Hermes",
+      okay_nabu: "Okay Nabu",
+      hey_jarvis: "Hey Jarvis",
+      hey_mycroft: "Hey Mycroft",
+    };
+    return fallbacks[wakeWordId] || wakeWordId || "Hey Hermes";
+  }
+
+  function populateWakeWordSelect(selectEl, selectedId) {
+    if (!selectEl) return;
+    const models = state.wakeWords.length
+      ? state.wakeWords
+      : [
+          { id: "hey_hermes", wake_word: "Hey Hermes", builtin: true },
+          { id: "okay_nabu", wake_word: "Okay Nabu", builtin: true },
+          { id: "hey_jarvis", wake_word: "Hey Jarvis", builtin: true },
+          { id: "hey_mycroft", wake_word: "Hey Mycroft", builtin: true },
+        ];
+    selectEl.innerHTML = "";
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.builtin ? m.wake_word : `${m.wake_word} (custom)`;
+      selectEl.appendChild(opt);
+    }
+    if (selectedId && models.some((m) => m.id === selectedId)) {
+      selectEl.value = selectedId;
+    }
+  }
+
+  function renderWakeWords(models) {
+    if (Array.isArray(models)) {
+      state.wakeWords = models;
+    }
+    if (els.wakeWordsList) {
+      els.wakeWordsList.innerHTML = "";
+      for (const m of state.wakeWords) {
+        const card = document.createElement("div");
+        card.className = "ww-card";
+        const info = document.createElement("div");
+        info.className = "stack-xs";
+        const title = document.createElement("strong");
+        title.textContent = m.wake_word;
+        const meta = document.createElement("span");
+        meta.className = "detail-text mono";
+        meta.textContent = m.builtin
+          ? `${m.id} · Built-in`
+          : `${m.id} · Custom (${Math.round((m.size_bytes || 0) / 1024)} KB)`;
+        info.appendChild(title);
+        info.appendChild(meta);
+        card.appendChild(info);
+        if (!m.builtin) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-quiet";
+          delBtn.textContent = "Remove";
+          delBtn.dataset.deleteWakeWordId = m.id;
+          card.appendChild(delBtn);
+        }
+        els.wakeWordsList.appendChild(card);
+      }
+    }
+    if (state.selectedDeviceId && !state.drawerDirty.wakeWord) {
+      const dev = state.devices.find((d) => d.device_id === state.selectedDeviceId);
+      if (dev) populateWakeWordSelect(els.drawerWakeWordSelect, dev.wake_word_id || "hey_hermes");
+    }
+    if (state.wizardDeviceId) {
+      const dev =
+        state.devices.find((d) => d.device_id === state.wizardDeviceId) ||
+        state.discoveredDevices.find((d) => d.device_id === state.wizardDeviceId);
+      populateWakeWordSelect(els.wizardWwSelect, (dev && dev.wake_word_id) || "hey_hermes");
+    }
+  }
+
+  async function openSetupWizard(deviceId) {
+    const dev =
+      state.devices.find((d) => d.device_id === deviceId) ||
+      state.discoveredDevices.find((d) => d.device_id === deviceId);
+    if (!dev || !els.wizardModal) return;
+
+    state.wizardDeviceId = deviceId;
+    state.wizardVerified = false;
+    const roomLabel = dev.room_id || "Unassigned";
+    const wwId = dev.wake_word_id || "hey_hermes";
+    const wwLabel = wakeWordLabelFor(wwId);
+
+    els.wizardDeviceSubtitle.textContent = `${roomLabel} · ${friendlyDeviceLabel(dev)} (${deviceId})`;
+    els.wizardPrompt.textContent = `Say '${wwLabel}' to wake the device up`;
+    els.wizardSubtext.textContent = "Setup will continue once the device hears you.";
+    els.wizardEmblem.classList.remove("wizard-verified");
+    els.wizardEmblem.classList.add("wizard-listening");
+    els.wizardWwPicker.classList.add("hidden");
+    hideAlert(els.wizardFeedback);
+    populateWakeWordSelect(els.wizardWwSelect, wwId);
+    els.wizardModal.classList.remove("hidden");
+
+    // Chime + flash the physical unit and enter local wake-word test mode (no cloud call).
+    await apiFetch(`/api/admin/devices/${encodeURIComponent(deviceId)}/identify`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    await apiFetch(`/api/admin/devices/${encodeURIComponent(deviceId)}/wake-test/start`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  async function closeSetupWizard() {
+    const devId = state.wizardDeviceId;
+    state.wizardDeviceId = null;
+    state.wizardVerified = false;
+    if (els.wizardModal) els.wizardModal.classList.add("hidden");
+    if (devId) {
+      await apiFetch(`/api/admin/devices/${encodeURIComponent(devId)}/wake-test/stop`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    }
+  }
+
   function renderHermesSettings(hermes) {
     if (!hermes || !els.hermesUrlInput) return;
     if (typeof hermes.hermes_base_url === "string") {
@@ -878,6 +1033,7 @@
       applyDevicesPayload(res.body.devices, res.body.discovered_devices);
       renderTimeouts(res.body.timeouts);
       if (res.body.hermes) renderHermesSettings(res.body.hermes);
+      if (res.body.wake_words) renderWakeWords(res.body.wake_words);
       if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
     } finally {
       els.refreshAllBtn.disabled = false;
@@ -1001,6 +1157,18 @@
           renderTimeouts(msg.timeouts);
         } else if (msg.type === "hermes_settings_updated" && msg.hermes) {
           renderHermesSettings(msg.hermes);
+        } else if (msg.type === "wake_words_updated" && msg.wake_words) {
+          renderWakeWords(msg.wake_words);
+        } else if (msg.type === "wake_test_detected" && msg.device_id) {
+          if (state.wizardDeviceId === msg.device_id) {
+            state.wizardVerified = true;
+            const heard = msg.wake_word || wakeWordLabelFor(msg.wake_word_id);
+            els.wizardEmblem.classList.remove("wizard-listening");
+            els.wizardEmblem.classList.add("wizard-verified");
+            els.wizardPrompt.textContent = `Heard '${heard}'!`;
+            els.wizardSubtext.textContent = "Your speaker is awake, verified, and ready to talk to Hermes.";
+            showAlert(els.wizardFeedback, `Wake word '${heard}' verified on this speaker.`, "ok");
+          }
         }
       } catch {
         /* ignore malformed ws frame */
@@ -1210,6 +1378,174 @@
     }
   });
 
+  if (els.drawerWakeWordSelect) {
+    els.drawerWakeWordSelect.addEventListener("change", () => {
+      state.drawerDirty.wakeWord = true;
+    });
+  }
+
+  if (els.wakeWordForm) {
+    els.wakeWordForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.selectedDeviceId) return;
+      hideAlert(els.drawerFeedback);
+      const wakeWordId = els.drawerWakeWordSelect.value;
+      const res = await apiFetch(
+        `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/wake-word`,
+        { method: "POST", body: JSON.stringify({ wake_word_id: wakeWordId }) }
+      );
+      if (res.ok && res.body) {
+        state.drawerDirty.wakeWord = false;
+        const label = wakeWordLabelFor(wakeWordId);
+        const msg =
+          res.body.delivered === false
+            ? `Saved wake word '${label}'. Speaker will apply it when reconnected.`
+            : `Switched speaker wake word to '${label}'.`;
+        showAlert(els.drawerFeedback, msg, "ok");
+        await loadOverview();
+      } else if (res.status !== 401) {
+        showAlert(
+          els.drawerFeedback,
+          (res.body && res.body.message) || "Failed to switch wake word.",
+          "fault"
+        );
+      }
+    });
+  }
+
+  if (els.runWakeWizardBtn) {
+    els.runWakeWizardBtn.addEventListener("click", () => {
+      if (state.selectedDeviceId) openSetupWizard(state.selectedDeviceId);
+    });
+  }
+
+  if (els.wizardSkipBtn) {
+    els.wizardSkipBtn.addEventListener("click", () => closeSetupWizard());
+  }
+  if (els.wizardDoneBtn) {
+    els.wizardDoneBtn.addEventListener("click", () => closeSetupWizard());
+  }
+  if (els.wizardChangeWwBtn) {
+    els.wizardChangeWwBtn.addEventListener("click", () => {
+      els.wizardWwPicker.classList.toggle("hidden");
+    });
+  }
+  if (els.wizardIdentifyBtn) {
+    els.wizardIdentifyBtn.addEventListener("click", async () => {
+      if (!state.wizardDeviceId) return;
+      await apiFetch(`/api/admin/devices/${encodeURIComponent(state.wizardDeviceId)}/identify`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    });
+  }
+  if (els.wizardWwApplyBtn) {
+    els.wizardWwApplyBtn.addEventListener("click", async () => {
+      if (!state.wizardDeviceId) return;
+      hideAlert(els.wizardFeedback);
+      const wakeWordId = els.wizardWwSelect.value;
+      const res = await apiFetch(
+        `/api/admin/devices/${encodeURIComponent(state.wizardDeviceId)}/wake-word`,
+        { method: "POST", body: JSON.stringify({ wake_word_id: wakeWordId }) }
+      );
+      if (res.ok) {
+        const label = wakeWordLabelFor(wakeWordId);
+        state.wizardVerified = false;
+        els.wizardEmblem.classList.remove("wizard-verified");
+        els.wizardEmblem.classList.add("wizard-listening");
+        els.wizardPrompt.textContent = `Say '${label}' to wake the device up`;
+        els.wizardSubtext.textContent = "Setup will continue once the device hears you.";
+        els.wizardWwPicker.classList.add("hidden");
+        await apiFetch(
+          `/api/admin/devices/${encodeURIComponent(state.wizardDeviceId)}/wake-test/start`,
+          { method: "POST", body: JSON.stringify({}) }
+        );
+        showAlert(els.wizardFeedback, `Switched wake word to '${label}'.`, "ok");
+        await loadOverview();
+      } else if (res.status !== 401) {
+        showAlert(
+          els.wizardFeedback,
+          (res.body && res.body.message) || "Failed to update wake word.",
+          "fault"
+        );
+      }
+    });
+  }
+
+  if (els.wakeWordsList) {
+    els.wakeWordsList.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-delete-wake-word-id]");
+      if (!btn) return;
+      hideAlert(els.wakeWordsFeedback);
+      const modelId = btn.dataset.deleteWakeWordId;
+      const res = await apiFetch(`/api/admin/wake-words/${encodeURIComponent(modelId)}`, {
+        method: "DELETE",
+      });
+      if (res.ok && res.body) {
+        renderWakeWords(res.body.wake_words);
+        showAlert(els.wakeWordsFeedback, `Removed custom wake word '${modelId}'.`, "ok");
+      } else if (res.status !== 401) {
+        showAlert(
+          els.wakeWordsFeedback,
+          (res.body && res.body.message) || "Failed to remove wake word.",
+          "fault"
+        );
+      }
+    });
+  }
+
+  if (els.uploadWakeWordForm) {
+    els.uploadWakeWordForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideAlert(els.wakeWordsFeedback);
+      const manifestFile = els.wwManifestFile.files && els.wwManifestFile.files[0];
+      const tfliteFile = els.wwTfliteFile.files && els.wwTfliteFile.files[0];
+      if (!manifestFile || !tfliteFile) {
+        showAlert(els.wakeWordsFeedback, "Select both a .json manifest and .tflite weights file.", "fault");
+        return;
+      }
+      els.uploadWakeWordBtn.disabled = true;
+      try {
+        const manifestText = await manifestFile.text();
+        let manifest;
+        try {
+          manifest = JSON.parse(manifestText);
+        } catch {
+          showAlert(els.wakeWordsFeedback, "Manifest file is not valid JSON.", "fault");
+          return;
+        }
+        const buf = await tfliteFile.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const tflite_b64 = btoa(binary);
+        const res = await apiFetch("/api/admin/wake-words", {
+          method: "POST",
+          body: JSON.stringify({ manifest, tflite_b64 }),
+        });
+        if (res.ok && res.body) {
+          els.uploadWakeWordForm.reset();
+          renderWakeWords(res.body.wake_words);
+          showAlert(
+            els.wakeWordsFeedback,
+            `Uploaded wake word '${res.body.model.wake_word}'. You can now select it on any speaker.`,
+            "ok"
+          );
+        } else if (res.status !== 401) {
+          showAlert(
+            els.wakeWordsFeedback,
+            (res.body && res.body.message) || "Failed to upload wake word model.",
+            "fault"
+          );
+        }
+      } finally {
+        els.uploadWakeWordBtn.disabled = false;
+      }
+    });
+  }
+
   els.sensitivityForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.selectedDeviceId) return;
@@ -1257,6 +1593,12 @@
       state.discoveredDrafts.delete(deviceId);
       showAlert(els.discoveredFeedback, `Paired speaker into ${roomId}.`, "ok");
       await loadOverview();
+      // Launch guided Speaker Setup wizard (beep + LED flash + live wake-word check)
+      // when pairing a connected speaker.
+      const pairedDev = state.devices.find((d) => d.device_id === deviceId);
+      if (pairedDev && pairedDev.connected) {
+        await openSetupWizard(deviceId);
+      }
     } else if (res.status !== 401) {
       showAlert(
         els.discoveredFeedback,

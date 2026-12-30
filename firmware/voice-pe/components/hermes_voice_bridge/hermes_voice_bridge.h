@@ -65,6 +65,9 @@ class HermesVoiceBridge : public Component {
   void add_on_test_audio_callback(std::function<void()> &&cb) {
     this->test_audio_callbacks_.add(std::move(cb));
   }
+  void add_on_identify_callback(std::function<void()> &&cb) {
+    this->identify_callbacks_.add(std::move(cb));
+  }
   void add_on_wake_sensitivity_command_callback(std::function<void(float)> &&cb) {
     this->wake_sensitivity_callbacks_.add(std::move(cb));
   }
@@ -76,7 +79,17 @@ class HermesVoiceBridge : public Component {
   void start_ws_client_();
   void stop_ws_client_();
   std::string build_ws_uri_() const;
+  std::string build_http_url_(const std::string &path) const;
   static std::string url_encode_(const std::string &value);
+
+  bool select_wake_word_(
+      const std::string &model_id,
+      const std::string &wake_word_label,
+      const std::string &model_url,
+      float probability_cutoff,
+      size_t sliding_window_size,
+      size_t tensor_arena_size);
+  void refresh_active_wake_word_();
 
   void send_json_(const std::string &json_str);
   void send_telemetry_(const char *capture_mode_override = nullptr);
@@ -112,6 +125,9 @@ class HermesVoiceBridge : public Component {
 
   bool playback_active_{false};
   bool playback_done_sent_{true};
+  bool wake_test_mode_{false};
+  uint32_t wake_test_started_ms_{0};
+  std::string active_wake_word_id_{"hey_hermes"};
   int volume_pct_{70};
   float wake_sensitivity_{0.5f};
   uint32_t last_telemetry_ms_{0};
@@ -125,6 +141,7 @@ class HermesVoiceBridge : public Component {
   CallbackManager<void(std::string)> alert_callbacks_{};
   CallbackManager<void(int)> volume_callbacks_{};
   CallbackManager<void()> test_audio_callbacks_{};
+  CallbackManager<void()> identify_callbacks_{};
   CallbackManager<void(float)> wake_sensitivity_callbacks_{};
 };
 
@@ -160,6 +177,13 @@ class TestAudioTrigger : public Trigger<> {
  public:
   explicit TestAudioTrigger(HermesVoiceBridge *parent) {
     parent->add_on_test_audio_callback([this]() { this->trigger(); });
+  }
+};
+
+class IdentifyTrigger : public Trigger<> {
+ public:
+  explicit IdentifyTrigger(HermesVoiceBridge *parent) {
+    parent->add_on_identify_callback([this]() { this->trigger(); });
   }
 };
 

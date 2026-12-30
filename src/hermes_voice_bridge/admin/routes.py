@@ -141,6 +141,7 @@ def mount_admin_routes(
                 "discovered_devices": registry.list_devices(paired=False),
                 "timeouts": coordinator.get_timeout_settings(),
                 "hermes": coordinator.get_hermes_settings(),
+                "wake_words": registry.wake_word_library.list_models(),
                 "diagnostics": diag_payload,
             }
         )
@@ -194,14 +195,23 @@ def mount_admin_routes(
         display_name = payload.get("display_name")
         if display_name is not None and not isinstance(display_name, str):
             return _json_error(400, "invalid_display_name", "display_name must be a string.")
+        wake_word_id = payload.get("wake_word_id")
+        if wake_word_id is not None and not isinstance(wake_word_id, str):
+            return _json_error(400, "invalid_wake_word", "wake_word_id must be a string.")
         try:
             record, delivered = await coordinator.pair_device(
                 device_id,
                 room_id=room_id,
                 display_name=display_name,
             )
+            if isinstance(wake_word_id, str) and wake_word_id.strip():
+                record, delivered = await registry.set_wake_word(
+                    device_id, wake_word_id.strip()
+                )
         except KeyError:
             return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        except ValueError as exc:
+            return _json_error(400, "invalid_wake_word", str(exc))
         return web.json_response(
             {
                 "ok": True,
@@ -301,6 +311,145 @@ def mount_admin_routes(
                 ),
             }
         )
+
+    async def handle_identify_device(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        device_id = request.match_info["device_id"].strip()
+        try:
+            record, delivered = await registry.identify_device(device_id)
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        return web.json_response(
+            {
+                "ok": True,
+                "delivered": delivered,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_set_wake_word(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        device_id = request.match_info["device_id"].strip()
+        payload = await _read_json_object(request)
+        wake_word_id = payload.get("wake_word_id")
+        if not isinstance(wake_word_id, str) or not wake_word_id.strip():
+            return _json_error(
+                400, "invalid_wake_word", "wake_word_id must be a non-empty string."
+            )
+        try:
+            record, delivered = await registry.set_wake_word(device_id, wake_word_id.strip())
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        except ValueError as exc:
+            return _json_error(400, "invalid_wake_word", str(exc))
+        return web.json_response(
+            {
+                "ok": True,
+                "delivered": delivered,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_wake_test_start(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        device_id = request.match_info["device_id"].strip()
+        try:
+            record, delivered = await registry.set_wake_test_mode(device_id, True)
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        return web.json_response(
+            {
+                "ok": True,
+                "delivered": delivered,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_wake_test_stop(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        device_id = request.match_info["device_id"].strip()
+        try:
+            record, delivered = await registry.set_wake_test_mode(device_id, False)
+        except KeyError:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        return web.json_response(
+            {
+                "ok": True,
+                "delivered": delivered,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
+    async def handle_list_wake_words(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        return web.json_response(
+            {"ok": True, "wake_words": registry.wake_word_library.list_models()}
+        )
+
+    async def handle_upload_wake_word(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        manifest = payload.get("manifest")
+        tflite_b64 = payload.get("tflite_b64")
+        model_id = payload.get("model_id")
+        if not isinstance(manifest, dict):
+            return _json_error(400, "invalid_manifest", "manifest must be a JSON object.")
+        if not isinstance(tflite_b64, str) or not tflite_b64.strip():
+            return _json_error(
+                400, "invalid_tflite", "tflite_b64 must be a base64-encoded TFLite binary."
+            )
+        if model_id is not None and not isinstance(model_id, str):
+            return _json_error(400, "invalid_model_id", "model_id must be a string.")
+        try:
+            info = registry.wake_word_library.add_custom_model(
+                manifest=manifest,
+                tflite_b64=tflite_b64,
+                model_id=model_id,
+            )
+        except ValueError as exc:
+            return _json_error(400, "invalid_wake_word_model", str(exc))
+        await registry.notify_event(
+            "wake_words_updated", {"wake_words": registry.wake_word_library.list_models()}
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "model": info.to_public_dict(),
+                "wake_words": registry.wake_word_library.list_models(),
+            },
+            status=201,
+        )
+
+    async def handle_delete_wake_word(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        model_id = request.match_info["model_id"].strip()
+        try:
+            deleted = registry.wake_word_library.delete_custom_model(model_id)
+        except ValueError as exc:
+            return _json_error(400, "cannot_delete_builtin", str(exc))
+        if not deleted:
+            return _json_error(404, "model_not_found", f"Wake word model {model_id!r} not found.")
+        await registry.notify_event(
+            "wake_words_updated", {"wake_words": registry.wake_word_library.list_models()}
+        )
+        return web.json_response(
+            {"ok": True, "wake_words": registry.wake_word_library.list_models()}
+        )
+
+    async def handle_download_wake_word_tflite(request: web.Request) -> web.StreamResponse:
+        model_id = request.match_info["model_id"].strip()
+        blob = registry.wake_word_library.get_tflite_bytes(model_id)
+        if blob is None:
+            raise web.HTTPNotFound(text="Wake word model not found")
+        return web.Response(body=blob, content_type="application/octet-stream")
 
     async def handle_diagnostics(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request)
@@ -514,6 +663,20 @@ def mount_admin_routes(
     app.router.add_post("/api/admin/devices/{device_id}/test-audio", handle_test_audio)
     app.router.add_post(
         "/api/admin/devices/{device_id}/wake-sensitivity", handle_wake_sensitivity
+    )
+    app.router.add_post("/api/admin/devices/{device_id}/identify", handle_identify_device)
+    app.router.add_post("/api/admin/devices/{device_id}/wake-word", handle_set_wake_word)
+    app.router.add_post(
+        "/api/admin/devices/{device_id}/wake-test/start", handle_wake_test_start
+    )
+    app.router.add_post(
+        "/api/admin/devices/{device_id}/wake-test/stop", handle_wake_test_stop
+    )
+    app.router.add_get("/api/admin/wake-words", handle_list_wake_words)
+    app.router.add_post("/api/admin/wake-words", handle_upload_wake_word)
+    app.router.add_delete("/api/admin/wake-words/{model_id}", handle_delete_wake_word)
+    app.router.add_get(
+        "/api/wake-words/{model_id}/model.tflite", handle_download_wake_word_tflite
     )
     app.router.add_get("/api/admin/diagnostics", handle_diagnostics)
     app.router.add_get("/api/admin/settings/hermes", handle_get_hermes_settings)

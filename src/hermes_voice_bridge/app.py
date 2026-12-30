@@ -8,6 +8,7 @@ import logging
 import signal
 import sys
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -16,6 +17,7 @@ from hermes_voice_bridge.admin.auth import AdminAuthManager
 from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
 from hermes_voice_bridge.admin.registry import DeviceRegistry
 from hermes_voice_bridge.admin.store import BridgeStateStore
+from hermes_voice_bridge.admin.wake_words import WakeWordLibrary
 from hermes_voice_bridge.config import BridgeConfig
 from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
 from hermes_voice_bridge.coordinator.rooms import RoomCoordinator
@@ -98,9 +100,17 @@ class BridgeServer:
                 if callable(setter):
                     setter(persisted.room_inactivity_timeout_s)
 
+        wake_word_dir = (
+            Path(config.bridge_state_path).parent / "wake_words"
+            if config.bridge_state_path
+            else None
+        )
+        self._wake_word_library = WakeWordLibrary(storage_dir=wake_word_dir)
+
         self._device_registry = device_registry or DeviceRegistry(
             stale_after_s=config.admin_telemetry_stale_s,
             state_store=self._state_store,
+            wake_word_library=self._wake_word_library,
         )
         if persisted is not None and persisted.devices:
             self._device_registry.hydrate_devices(persisted.devices)

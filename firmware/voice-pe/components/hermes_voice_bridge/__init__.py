@@ -26,6 +26,7 @@ CONF_ON_STATE_CHANGE = "on_state_change"
 CONF_ON_ALERT = "on_alert"
 CONF_ON_VOLUME_COMMAND = "on_volume_command"
 CONF_ON_TEST_AUDIO = "on_test_audio"
+CONF_ON_IDENTIFY = "on_identify"
 CONF_ON_WAKE_SENSITIVITY_COMMAND = "on_wake_sensitivity_command"
 
 hermes_ns = cg.esphome_ns.namespace("hermes_voice_bridge")
@@ -45,6 +46,7 @@ VolumeCommandTrigger = hermes_ns.class_(
     "VolumeCommandTrigger", automation.Trigger.template(cg.int_)
 )
 TestAudioTrigger = hermes_ns.class_("TestAudioTrigger", automation.Trigger.template())
+IdentifyTrigger = hermes_ns.class_("IdentifyTrigger", automation.Trigger.template())
 WakeSensitivityCommandTrigger = hermes_ns.class_(
     "WakeSensitivityCommandTrigger", automation.Trigger.template(cg.float_)
 )
@@ -81,6 +83,9 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Optional(CONF_ON_TEST_AUDIO): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(TestAudioTrigger)}
+            ),
+            cv.Optional(CONF_ON_IDENTIFY): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(IdentifyTrigger)}
             ),
             cv.Optional(CONF_ON_WAKE_SENSITIVITY_COMMAND): automation.validate_automation(
                 {
@@ -134,6 +139,10 @@ async def to_code(config):
         await automation.build_automation(trigger, [(cg.int_, "volume")], conf)
 
     for conf in config.get(CONF_ON_TEST_AUDIO, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [], conf)
+
+    for conf in config.get(CONF_ON_IDENTIFY, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         await automation.build_automation(trigger, [], conf)
 

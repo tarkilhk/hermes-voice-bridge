@@ -181,6 +181,20 @@ hermes_voice_bridge:
         id: play_sound
         priority: true
         sound_file: "wake_word_triggered_sound"
+  on_identify:
+    - script.execute:
+        id: play_sound
+        priority: true
+        sound_file: "wake_word_triggered_sound"
+    - light.turn_on:
+        id: voice_assistant_leds
+        brightness: 90%
+        red: 100%
+        green: 78%
+        blue: 25%
+        effect: "Center Button Touched"
+    - delay: 650ms
+    - script.execute: control_leds
   on_wake_sensitivity_command:
     - select.set:
         id: wake_word_sensitivity
@@ -193,9 +207,13 @@ hermes_voice_bridge:
           return std::string("Very sensitive");
 
 # Disable upstream turn-based voice_assistant wake trigger; hermes_voice_bridge
-# subscribes directly to mww via on_wake_detected above.
+# subscribes directly to mww via on_wake_detected above. Also bundle the
+# microWakeWord v2 "Hey Hermes" model right alongside Okay Nabu / Hey Jarvis / Hey Mycroft.
 micro_wake_word:
   on_wake_word_detected: !remove
+  models:
+    - model: https://raw.githubusercontent.com/majorminorlabs/hermes-voice/main/wakeword/model/hey_hermes.json
+      id: hey_hermes
 
 # Sync physical/software mute, rotary volume dial, and wake sensitivity to the bridge.
 switch:

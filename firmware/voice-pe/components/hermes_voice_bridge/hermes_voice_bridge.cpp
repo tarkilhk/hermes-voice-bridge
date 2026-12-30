@@ -8,9 +8,13 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
+
+#include <esp_http_client.h>
 
 #include "esphome/components/audio/audio.h"
 #include "esphome/components/json/json_util.h"
+#include "esphome/components/micro_wake_word/model_data.h"
 #include "esphome/components/network/util.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -31,6 +35,10 @@ static constexpr size_t DOWNLINK_CHUNK_BYTES = 960;
 static constexpr size_t MAX_TEXT_FRAME_BYTES = 4096;
 // Quiet window after last downlink PCM chunk + empty speaker buffer before emitting playback_done
 static constexpr uint32_t PLAYBACK_DONE_SETTLE_MS = 350;
+// Safety timeout for onboarding wake-word verification mode
+static constexpr uint32_t WAKE_TEST_TIMEOUT_MS = 90000;
+// Maximum runtime-downloaded TFLite model size (512 KB)
+static constexpr size_t MAX_RUNTIME_MODEL_BYTES = 512 * 1024;
 
 void HermesVoiceBridge::setup() {
   this->uplink_ring_ = ring_buffer::RingBuffer::create(
@@ -57,17 +65,36 @@ void HermesVoiceBridge::setup() {
   }
 
   if (this->mww_ != nullptr) {
+    this->refresh_active_wake_word_();
     this->mww_->add_on_wake_word_detected_callback([this](const micro_wake_word::DetectionEvent &event) {
       if (!event.detected) {
         return;
       }
       std::string wake_word;
+      std::string model_id;
       if (event.wake_word != nullptr && !event.wake_word->empty()) {
         wake_word = *event.wake_word;
-      } else if (event.id != nullptr) {
-        wake_word = *event.id;
       }
-      ESP_LOGI(TAG, "Local microWakeWord detected: %s", wake_word.c_str());
+      if (event.id != nullptr && !event.id->empty()) {
+        model_id = *event.id;
+      }
+      if (wake_word.empty()) {
+        wake_word = model_id;
+      }
+      ESP_LOGI(TAG, "Local microWakeWord detected: %s (id=%s)", wake_word.c_str(), model_id.c_str());
+
+      if (this->wake_test_mode_ && model_id != "stop" && wake_word != "stop") {
+        this->wake_test_mode_ = false;
+        auto payload = json::build_json([&](JsonObject root) {
+          root["type"] = "wake_test_detected";
+          root["wake_word"] = wake_word;
+          root["wake_word_id"] = model_id.empty() ? this->active_wake_word_id_ : model_id;
+        });
+        this->send_json_(std::string(payload.c_str(), payload.size()));
+        this->identify_callbacks_.call();
+        return;
+      }
+
       this->wake_detected_callbacks_.call(wake_word);
     });
   }
@@ -132,6 +159,158 @@ std::string HermesVoiceBridge::build_ws_uri_() const {
   }
   return base + "/ws/device/" + url_encode_(this->device_id_) +
          "?name=" + url_encode_(this->display_name_) + "&in_rate=16000&out_rate=24000";
+}
+
+std::string HermesVoiceBridge::build_http_url_(const std::string &path) const {
+  if (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0) {
+    return path;
+  }
+  if (this->bridge_url_.empty()) {
+    return "";
+  }
+  std::string base = this->bridge_url_;
+  if (base.rfind("ws://", 0) == 0) {
+    base.replace(0, 5, "http://");
+  } else if (base.rfind("wss://", 0) == 0) {
+    base.replace(0, 6, "https://");
+  } else if (base.rfind("http://", 0) != 0 && base.rfind("https://", 0) != 0) {
+    base = "http://" + base;
+  }
+  auto ws_pos = base.find("/ws/");
+  if (ws_pos != std::string::npos) {
+    base.erase(ws_pos);
+  }
+  if (!path.empty() && path.front() != '/') {
+    return base + "/" + path;
+  }
+  return base + path;
+}
+
+void HermesVoiceBridge::refresh_active_wake_word_() {
+  if (this->mww_ == nullptr) {
+    return;
+  }
+  for (auto *model : this->mww_->get_wake_words()) {
+    if (model != nullptr && !model->get_internal_only() && model->is_enabled()) {
+      this->active_wake_word_id_ = model->get_id();
+      return;
+    }
+  }
+}
+
+bool HermesVoiceBridge::select_wake_word_(
+    const std::string &model_id,
+    const std::string &wake_word_label,
+    const std::string &model_url,
+    float probability_cutoff,
+    size_t sliding_window_size,
+    size_t tensor_arena_size) {
+  if (this->mww_ == nullptr || model_id.empty() || model_id == "stop") {
+    return false;
+  }
+
+  auto *target = this->mww_->get_model_by_id(model_id);
+  if (target == nullptr && !model_url.empty()) {
+    std::string full_url = this->build_http_url_(model_url);
+    ESP_LOGI(TAG, "Downloading custom microWakeWord model '%s' from %s", model_id.c_str(), full_url.c_str());
+
+    esp_http_client_config_t http_cfg = {};
+    http_cfg.url = full_url.c_str();
+    http_cfg.timeout_ms = 10000;
+    http_cfg.buffer_size = 4096;
+    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+    if (client == nullptr) {
+      ESP_LOGE(TAG, "esp_http_client_init failed for %s", model_id.c_str());
+      return false;
+    }
+
+    bool ok = false;
+    std::vector<uint8_t> downloaded;
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+      int64_t content_len = esp_http_client_fetch_headers(client);
+      int status = esp_http_client_get_status_code(client);
+      if (status == 200 && content_len <= static_cast<int64_t>(MAX_RUNTIME_MODEL_BYTES)) {
+        if (content_len > 0) {
+          downloaded.reserve(static_cast<size_t>(content_len));
+        }
+        uint8_t chunk[2048];
+        while (true) {
+          int n = esp_http_client_read(client, reinterpret_cast<char *>(chunk), sizeof(chunk));
+          if (n < 0) {
+            downloaded.clear();
+            break;
+          }
+          if (n == 0) {
+            break;
+          }
+          if (downloaded.size() + static_cast<size_t>(n) > MAX_RUNTIME_MODEL_BYTES) {
+            ESP_LOGE(TAG, "Custom model '%s' exceeded max size", model_id.c_str());
+            downloaded.clear();
+            break;
+          }
+          downloaded.insert(downloaded.end(), chunk, chunk + n);
+        }
+        ok = !downloaded.empty();
+      } else {
+        ESP_LOGE(TAG, "HTTP %d downloading custom wake word '%s'", status, model_id.c_str());
+      }
+      esp_http_client_close(client);
+    }
+    esp_http_client_cleanup(client);
+
+    if (!ok) {
+      return false;
+    }
+
+    auto model_data = std::make_shared<micro_wake_word::ModelData>();
+    if (!model_data->allocate(downloaded.size())) {
+      ESP_LOGE(TAG, "Failed to allocate %zu bytes for custom model '%s'", downloaded.size(), model_id.c_str());
+      return false;
+    }
+    std::memcpy(model_data->get_write_pointer(), downloaded.data(), downloaded.size());
+    if (!model_data->validate_and_mark_ready()) {
+      ESP_LOGE(TAG, "Custom model '%s' failed TFLite validation", model_id.c_str());
+      return false;
+    }
+
+    uint8_t cutoff_u8 = static_cast<uint8_t>(std::clamp(probability_cutoff * 255.0f, 1.0f, 255.0f));
+    size_t window = std::clamp<size_t>(sliding_window_size, 1, 20);
+    size_t arena = std::clamp<size_t>(tensor_arena_size, 8192, 262144);
+    std::string label = wake_word_label.empty() ? model_id : wake_word_label;
+    auto runtime_model = std::make_unique<micro_wake_word::WakeWordModel>(
+        model_id,
+        model_data,
+        cutoff_u8,
+        window,
+        label,
+        std::vector<std::string>{"en"},
+        arena);
+    if (!this->mww_->add_runtime_model(std::move(runtime_model))) {
+      ESP_LOGE(TAG, "MicroWakeWord rejected runtime model '%s'", model_id.c_str());
+      return false;
+    }
+    target = this->mww_->get_model_by_id(model_id);
+  }
+
+  if (target == nullptr) {
+    ESP_LOGW(TAG, "Wake word model '%s' not available on device", model_id.c_str());
+    return false;
+  }
+
+  for (auto *m : this->mww_->get_wake_words()) {
+    if (m == nullptr || m->get_internal_only()) {
+      continue;
+    }
+    if (m->get_id() == model_id) {
+      m->enable();
+    } else {
+      m->disable();
+    }
+  }
+  this->active_wake_word_id_ = model_id;
+  ESP_LOGI(TAG, "Active wake word switched to '%s'", model_id.c_str());
+  this->send_telemetry_();
+  return true;
 }
 
 void HermesVoiceBridge::start_ws_client_() {
@@ -289,6 +468,9 @@ void HermesVoiceBridge::loop() {
   this->pump_downlink_audio_();
 
   const uint32_t now = millis();
+  if (this->wake_test_mode_ && (now - this->wake_test_started_ms_) >= WAKE_TEST_TIMEOUT_MS) {
+    this->wake_test_mode_ = false;
+  }
   if (this->ws_connected_.load(std::memory_order_relaxed) &&
       (now - this->last_telemetry_ms_) >= this->telemetry_interval_ms_) {
     this->send_telemetry_();
@@ -496,6 +678,7 @@ void HermesVoiceBridge::send_telemetry_(const char *capture_mode_override) {
     root["capture_mode"] = capture_mode;
     root["volume"] = this->volume_pct_;
     root["wake_sensitivity"] = this->wake_sensitivity_;
+    root["wake_word_id"] = this->active_wake_word_id_;
     root["muted"] = this->muted_.load(std::memory_order_relaxed);
   });
   this->send_json_(std::string(payload.c_str(), payload.size()));
@@ -552,6 +735,23 @@ void HermesVoiceBridge::handle_inbound_json_(const std::string &raw) {
       } else if (std::strcmp(cmd, "play_test_audio") == 0) {
         ESP_LOGI(TAG, "Admin play_test_audio");
         this->test_audio_callbacks_.call();
+      } else if (std::strcmp(cmd, "identify") == 0) {
+        ESP_LOGI(TAG, "Admin identify (beep + LED flash)");
+        this->identify_callbacks_.call();
+      } else if (std::strcmp(cmd, "wake_test") == 0) {
+        bool active = root["active"] | false;
+        this->wake_test_mode_ = active;
+        this->wake_test_started_ms_ = millis();
+        ESP_LOGI(TAG, "Admin wake_test -> %s", active ? "ON" : "OFF");
+      } else if (std::strcmp(cmd, "set_wake_word") == 0 &&
+                 root["wake_word_id"].is<const char *>()) {
+        std::string ww_id = root["wake_word_id"].as<const char *>();
+        std::string ww_label = root["wake_word"] | "";
+        std::string ww_url = root["model_url"] | "";
+        float cutoff = root["probability_cutoff"] | 0.90f;
+        size_t window = root["sliding_window_size"] | 5;
+        size_t arena = root["tensor_arena_size"] | 30000;
+        this->select_wake_word_(ww_id, ww_label, ww_url, cutoff, window, arena);
       } else if (std::strcmp(cmd, "set_wake_sensitivity") == 0 &&
                  root["wake_sensitivity"].is<float>()) {
         float sens = std::clamp(root["wake_sensitivity"].as<float>(), 0.0f, 1.0f);
