@@ -170,6 +170,9 @@
     gptLiveVoices: [],
     activeGptLiveVoice: null,
     gptLiveVoiceDirty: false,
+    voicePreviewBusy: false,
+    voicePreviewPlaying: false,
+    voicePreviewBlobUrl: null,
     speakerRecognition: {
       settings: { enabled: false, threshold: 0.6, min_speech_s: 0.8, guest_isolation: false },
       model_name: "",
@@ -256,6 +259,8 @@
     hermesVoiceActive: document.getElementById("hermes-voice-active"),
     hermesVoiceFeedback: document.getElementById("hermes-voice-feedback"),
     hermesVoiceSaveBtn: document.getElementById("hermes-voice-save-btn"),
+    hermesVoicePreviewBtn: document.getElementById("hermes-voice-preview-btn"),
+    hermesVoicePreviewAudio: document.getElementById("hermes-voice-preview-audio"),
 
     drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
@@ -660,6 +665,7 @@
       els.optionsBtn.setAttribute("aria-current", "page");
     } else {
       els.optionsBtn.removeAttribute("aria-current");
+      stopVoicePreview();
     }
 
     els.consoleChassis.classList.toggle("is-empty", !isOptions && state.devices.length === 0);
@@ -2245,9 +2251,139 @@
     });
   }
 
+  function stopVoicePreview() {
+    if (els.hermesVoicePreviewAudio) {
+      try {
+        els.hermesVoicePreviewAudio.pause();
+        els.hermesVoicePreviewAudio.currentTime = 0;
+      } catch {
+        /* ignore */
+      }
+      els.hermesVoicePreviewAudio.classList.add("hidden");
+    }
+    state.voicePreviewPlaying = false;
+    if (els.hermesVoicePreviewBtn && !state.voicePreviewBusy) {
+      els.hermesVoicePreviewBtn.textContent = "Preview voice";
+    }
+  }
+
+  if (els.hermesVoicePreviewAudio) {
+    els.hermesVoicePreviewAudio.addEventListener("ended", () => {
+      state.voicePreviewPlaying = false;
+      if (els.hermesVoicePreviewBtn && !state.voicePreviewBusy) {
+        els.hermesVoicePreviewBtn.textContent = "Preview voice";
+      }
+    });
+    els.hermesVoicePreviewAudio.addEventListener("error", () => {
+      state.voicePreviewPlaying = false;
+      if (els.hermesVoicePreviewBtn && !state.voicePreviewBusy) {
+        els.hermesVoicePreviewBtn.textContent = "Preview voice";
+      }
+    });
+  }
+
   if (els.hermesVoiceSelect) {
     els.hermesVoiceSelect.addEventListener("change", () => {
       state.gptLiveVoiceDirty = true;
+      stopVoicePreview();
+    });
+  }
+
+  if (els.hermesVoicePreviewBtn) {
+    els.hermesVoicePreviewBtn.addEventListener("click", async () => {
+      if (state.voicePreviewBusy) return;
+      if (state.voicePreviewPlaying) {
+        stopVoicePreview();
+        hideAlert(els.hermesVoiceFeedback);
+        return;
+      }
+
+      stopVoicePreview();
+      const voiceVal = els.hermesVoiceSelect ? els.hermesVoiceSelect.value : "";
+      const label = gptLiveVoiceLabelFor(voiceVal);
+
+      state.voicePreviewBusy = true;
+      els.hermesVoicePreviewBtn.disabled = true;
+      els.hermesVoicePreviewBtn.textContent = "Generating preview…";
+      if (els.hermesVoiceSelect) els.hermesVoiceSelect.disabled = true;
+      showAlert(
+        els.hermesVoiceFeedback,
+        `Generating live voice preview for "${label}"…`,
+        "ok"
+      );
+
+      try {
+        const resp = await fetch(`${BASE_PATH}/api/admin/settings/voice/preview`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ voice: voiceVal }),
+        });
+
+        if (resp.status === 401) {
+          setAuthenticated(false, true);
+          return;
+        }
+
+        if (!resp.ok) {
+          let errMsg = "Failed to generate voice preview.";
+          try {
+            const errBody = await resp.json();
+            if (errBody && errBody.message) errMsg = errBody.message;
+          } catch {
+            /* ignore non-JSON error */
+          }
+          showAlert(els.hermesVoiceFeedback, errMsg, "fault");
+          return;
+        }
+
+        const blob = await resp.blob();
+        if (state.voicePreviewBlobUrl) {
+          URL.revokeObjectURL(state.voicePreviewBlobUrl);
+        }
+        state.voicePreviewBlobUrl = URL.createObjectURL(blob);
+
+        if (els.hermesVoicePreviewAudio) {
+          els.hermesVoicePreviewAudio.src = state.voicePreviewBlobUrl;
+          els.hermesVoicePreviewAudio.classList.add("hidden");
+          state.voicePreviewBusy = false;
+          els.hermesVoicePreviewBtn.disabled = false;
+          if (els.hermesVoiceSelect) els.hermesVoiceSelect.disabled = false;
+
+          try {
+            state.voicePreviewPlaying = true;
+            els.hermesVoicePreviewBtn.textContent = "Stop preview";
+            await els.hermesVoicePreviewAudio.play();
+            showAlert(
+              els.hermesVoiceFeedback,
+              `Playing "${label}": "Hello, nice to meet you. I'm your home voice assistant."`,
+              "ok"
+            );
+          } catch {
+            state.voicePreviewPlaying = false;
+            els.hermesVoicePreviewBtn.textContent = "Preview voice";
+            els.hermesVoicePreviewAudio.classList.remove("hidden");
+            showAlert(
+              els.hermesVoiceFeedback,
+              `Preview ready for "${label}" — press Play above to listen.`,
+              "ok"
+            );
+          }
+        }
+      } catch {
+        showAlert(
+          els.hermesVoiceFeedback,
+          "Could not reach the bridge to generate voice preview.",
+          "fault"
+        );
+      } finally {
+        state.voicePreviewBusy = false;
+        els.hermesVoicePreviewBtn.disabled = false;
+        if (els.hermesVoiceSelect) els.hermesVoiceSelect.disabled = false;
+        if (!state.voicePreviewPlaying) {
+          els.hermesVoicePreviewBtn.textContent = "Preview voice";
+        }
+      }
     });
   }
 

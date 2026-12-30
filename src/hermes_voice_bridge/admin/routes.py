@@ -19,7 +19,12 @@ from aiohttp import WSMsgType, web
 from hermes_voice_bridge.admin.auth import ADMIN_COOKIE_NAME, AdminAuthManager
 from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
 from hermes_voice_bridge.coordinator.session import VoiceCoordinator
-from hermes_voice_bridge.errors import HermesRpcError
+from hermes_voice_bridge.errors import (
+    HermesRpcError,
+    ProtocolViolationError,
+    SubscriptionAuthError,
+    VoiceConnectionError,
+)
 from hermes_voice_bridge.hermes.models import CHATGPT_LIVE_VOICES
 
 logger = logging.getLogger(__name__)
@@ -727,6 +732,43 @@ def mount_admin_routes(
             }
         )
 
+    async def handle_preview_gpt_live_voice(request: web.Request) -> web.StreamResponse:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        voice_val = payload.get("voice")
+        if not isinstance(voice_val, str):
+            return _json_error(
+                400,
+                "invalid_voice",
+                "voice must be a string (one of the ChatGPT subscription voices, or blank for default).",
+            )
+        refresh = bool(payload.get("refresh", False))
+        try:
+            wav_bytes, cached = await coordinator.preview_gpt_live_voice(
+                voice_val, refresh=refresh
+            )
+        except ValueError as exc:
+            return _json_error(400, "invalid_voice", str(exc))
+        except SubscriptionAuthError as exc:
+            detail = diag_svc._sanitize(str(exc)) or "ChatGPT subscription voice is unavailable."
+            return _json_error(503, "subscription_unavailable", detail)
+        except HermesRpcError as exc:
+            detail = diag_svc._sanitize(str(exc)) or "Failed to configure Hermes for voice preview."
+            status_code = 409 if exc.code == 409 else 502
+            error_code = "hermes_config_locked" if exc.code == 409 else "hermes_config_error"
+            return _json_error(status_code, error_code, detail)
+        except (VoiceConnectionError, ProtocolViolationError) as exc:
+            detail = diag_svc._sanitize(str(exc)) or "Failed to generate voice preview."
+            return _json_error(502, "voice_preview_failed", detail)
+        return web.Response(
+            body=wav_bytes,
+            content_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Voice-Preview-Cached": "1" if cached else "0",
+            },
+        )
+
     async def handle_get_timeouts(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request)
         return web.json_response({"ok": True, "timeouts": coordinator.get_timeout_settings()})
@@ -911,6 +953,7 @@ def mount_admin_routes(
     app.router.add_get("/api/admin/settings/voice", handle_get_gpt_live_voice)
     app.router.add_patch("/api/admin/settings/voice", handle_update_gpt_live_voice)
     app.router.add_post("/api/admin/settings/voice", handle_update_gpt_live_voice)
+    app.router.add_post("/api/admin/settings/voice/preview", handle_preview_gpt_live_voice)
     app.router.add_get("/api/admin/settings/timeouts", handle_get_timeouts)
     app.router.add_patch("/api/admin/settings/timeouts", handle_update_timeouts)
     app.router.add_post("/api/admin/settings/timeouts", handle_update_timeouts)

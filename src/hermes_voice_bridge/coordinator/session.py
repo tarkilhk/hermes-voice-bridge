@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
+import time
+import wave
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -30,6 +33,7 @@ from hermes_voice_bridge.errors import (
 )
 from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.hermes.models import (
+    CHATGPT_LIVE_VOICE_IDS,
     HermesEvent,
     HermesServerRequest,
     normalize_chatgpt_live_voice,
@@ -62,6 +66,24 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PRECONNECT_MAX_DURATION_S = 10.0
 BYTES_PER_SECOND_PCM16 = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * AUDIO_SAMPLE_WIDTH  # 48_000
+VOICE_PREVIEW_TEXT = "Hello, nice to meet you. I'm your home voice assistant."
+VOICE_PREVIEW_PERSONA = (
+    "You are giving a brief voice preview. Speak the provided greeting warmly and naturally, "
+    "then stop immediately. Do not add follow-up questions and do not delegate."
+)
+_VOICE_PREVIEW_CACHE_MAX = 16
+_VOICE_PREVIEW_SILENCE_PEAK = 48
+
+
+def _encode_pcm16_wav(pcm_bytes: bytes) -> bytes:
+    """Wrap 24 kHz mono s16le PCM16 bytes in a standard RIFF WAV container in memory."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(AUDIO_CHANNELS)
+        wf.setsampwidth(AUDIO_SAMPLE_WIDTH)
+        wf.setframerate(AUDIO_SAMPLE_RATE)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
 
 RoomCallState = Literal["idle", "connecting", "listening", "thinking", "speaking"]
 AlertCode = Literal["subscription_unavailable", "quota_exceeded", "voice_error"]
@@ -697,6 +719,8 @@ class VoiceCoordinator:
         self._active_call: _ActiveCall | None = None
         self._next_call_id: int = 0
         self._wake_lock = asyncio.Lock()
+        self._voice_preview_lock = asyncio.Lock()
+        self._voice_preview_cache: dict[tuple[str, str, str], bytes] = {}
         self._unsub_server_requests: list[Callable[[], None]] = []
         self._server_request_hooks_installed = False
 
@@ -758,6 +782,7 @@ class VoiceCoordinator:
 
         new_config = replace(self._config, **updates) if updates else self._config
         self._config = new_config
+        self._voice_preview_cache.clear()
 
         hermes_updater = getattr(self._hermes, "update_config", None)
         if callable(hermes_updater):
@@ -789,6 +814,211 @@ class VoiceCoordinator:
             "gpt_live_voice_updated", {"voice": normalized}
         )
         return normalized
+
+    async def preview_gpt_live_voice(
+        self,
+        voice: str,
+        *,
+        start_timeout_s: float = 10.0,
+        max_duration_s: float = 8.0,
+        end_silence_s: float = 0.7,
+        refresh: bool = False,
+    ) -> tuple[bytes, bool]:
+        """Generate or return a cached in-memory WAV preview for a ChatGPT GPT-Live voice.
+
+        Opens a short headless GPT-Live session with ``VOICE_PREVIEW_TEXT``. If the requested
+        voice differs from the profile's currently saved voice, temporarily updates Hermes
+        during the SDP handshake and restores the original voice immediately afterward.
+        Returns ``(wav_bytes, from_cache)``. Zero audio is written to disk.
+        """
+        normalized = normalize_chatgpt_live_voice(voice)
+        async with self._voice_preview_lock:
+            cache_key = (
+                self._config.hermes_base_url,
+                self._config.hermes_profile or "",
+                normalized,
+            )
+            if not refresh and cache_key in self._voice_preview_cache:
+                return self._voice_preview_cache[cache_key], True
+
+            status = await self._voice_engine.check_preflight()
+            engine_status = status.engines.get("gpt-live") or status.engines.get("gpt_live")
+            if engine_status is None and status.engines:
+                engine_status = next(iter(status.engines.values()))
+            raw_current = (
+                (engine_status.voice or "").strip().lower()
+                if engine_status is not None and engine_status.voice
+                else ""
+            )
+            original_voice = raw_current if raw_current in CHATGPT_LIVE_VOICE_IDS else ""
+            swapped_voice = normalized != original_voice
+
+            if swapped_voice:
+                await self._hermes.update_gpt_live_voice(normalized)
+
+            conn: LiveVoiceConnection | None = None
+            try:
+                conn = await self._voice_engine.connect(
+                    VoiceSessionContext(
+                        room_name="voice-preview",
+                        device_id="admin-preview",
+                        developer_persona=VOICE_PREVIEW_PERSONA,
+                    )
+                )
+            finally:
+                if swapped_voice:
+                    try:
+                        await self._hermes.update_gpt_live_voice(original_voice)
+                    except Exception:
+                        logger.warning(
+                            "Failed to restore original Hermes GPT-Live voice %r after preview",
+                            original_voice,
+                            exc_info=True,
+                        )
+
+            try:
+                wav_bytes = await self._capture_voice_preview_wav(
+                    conn,
+                    start_timeout_s=start_timeout_s,
+                    max_duration_s=max_duration_s,
+                    end_silence_s=end_silence_s,
+                )
+            finally:
+                await conn.close()
+
+            while len(self._voice_preview_cache) >= _VOICE_PREVIEW_CACHE_MAX:
+                oldest_key = next(iter(self._voice_preview_cache))
+                del self._voice_preview_cache[oldest_key]
+            self._voice_preview_cache[cache_key] = wav_bytes
+            return wav_bytes, False
+
+    async def _capture_voice_preview_wav(
+        self,
+        conn: LiveVoiceConnection,
+        *,
+        start_timeout_s: float,
+        max_duration_s: float,
+        end_silence_s: float,
+    ) -> bytes:
+        """Speak ``VOICE_PREVIEW_TEXT`` on an open live connection and capture one WAV clip."""
+        # Wait briefly for SessionStartedEvent if the peer sends one before accepting appends.
+        start_wait_deadline = time.monotonic() + min(0.8, start_timeout_s)
+        while True:
+            rem = start_wait_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                ev = await conn.next_event(timeout_s=rem)
+            except TimeoutError:
+                break
+            if isinstance(ev, SessionStartedEvent):
+                break
+            if isinstance(ev, WireErrorEvent):
+                raise VoiceConnectionError(
+                    f"Voice preview failed ({ev.code or 'wire_error'}): {ev.message}"
+                )
+            if isinstance(ev, SessionClosedEvent):
+                raise VoiceConnectionError(
+                    f"Voice preview session closed early ({ev.reason or 'closed'})."
+                )
+
+        try:
+            conn.pause_input_audio()
+        except Exception:
+            pass
+        conn.send_speakable(VOICE_PREVIEW_TEXT, delegation_id=None)
+
+        wire_error: str | None = None
+        session_closed = asyncio.Event()
+
+        async def _watch_events() -> None:
+            nonlocal wire_error
+            try:
+                while True:
+                    ev = await conn.next_event()
+                    if isinstance(ev, WireErrorEvent):
+                        wire_error = f"{ev.code or 'wire_error'}: {ev.message}"
+                        session_closed.set()
+                        return
+                    if isinstance(ev, SessionClosedEvent):
+                        session_closed.set()
+                        return
+            except asyncio.CancelledError:
+                return
+
+        watcher = asyncio.create_task(_watch_events(), name="voice-preview-events")
+        collected = bytearray()
+        speech_started = False
+        trailing_silence_bytes = 0
+        min_speech_bytes = int(0.35 * BYTES_PER_SECOND_PCM16)
+        end_silence_bytes = max(AUDIO_SAMPLE_WIDTH, int(end_silence_s * BYTES_PER_SECOND_PCM16))
+        tail_keep_bytes = int(0.15 * BYTES_PER_SECOND_PCM16)
+        tail_keep_bytes -= tail_keep_bytes % AUDIO_SAMPLE_WIDTH
+        max_bytes = max(AUDIO_SAMPLE_WIDTH, int(max_duration_s * BYTES_PER_SECOND_PCM16))
+        start_deadline = time.monotonic() + start_timeout_s
+
+        try:
+            while len(collected) < max_bytes:
+                if not speech_started:
+                    remaining = start_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wait_s = min(0.5, remaining)
+                else:
+                    wait_s = end_silence_s
+
+                try:
+                    pcm = await conn.next_output_audio(timeout_s=wait_s)
+                except TimeoutError:
+                    if speech_started or session_closed.is_set():
+                        break
+                    continue
+
+                if not pcm:
+                    continue
+                usable = len(pcm) - (len(pcm) % AUDIO_SAMPLE_WIDTH)
+                if usable <= 0:
+                    continue
+
+                peak = int(np.max(np.abs(np.frombuffer(pcm[:usable], dtype="<i2"))))
+                if not speech_started:
+                    if peak <= _VOICE_PREVIEW_SILENCE_PEAK:
+                        if session_closed.is_set():
+                            break
+                        continue
+                    speech_started = True
+                    collected.extend(pcm[:usable])
+                    trailing_silence_bytes = 0
+                else:
+                    collected.extend(pcm[:usable])
+                    if peak <= _VOICE_PREVIEW_SILENCE_PEAK:
+                        trailing_silence_bytes += usable
+                        if (
+                            trailing_silence_bytes >= end_silence_bytes
+                            and len(collected) >= min_speech_bytes
+                        ):
+                            trim = max(0, trailing_silence_bytes - tail_keep_bytes)
+                            trim -= trim % AUDIO_SAMPLE_WIDTH
+                            if trim > 0 and trim < len(collected):
+                                del collected[-trim:]
+                            break
+                    else:
+                        trailing_silence_bytes = 0
+        finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+        if not collected:
+            if wire_error:
+                raise VoiceConnectionError(f"Voice preview error: {wire_error}")
+            raise VoiceConnectionError(
+                "Timed out waiting for voice preview audio from GPT-Live."
+            )
+
+        return _encode_pcm16_wav(bytes(collected))
 
     def get_timeout_settings(self) -> dict[str, float]:
         """Return the two independent timeout settings (Live voice silence & Room inactivity)."""

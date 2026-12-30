@@ -1367,3 +1367,154 @@ async def test_admin_gpt_live_voice_picker_end_to_end() -> None:
                     body = json.loads(raw)
                     assert body["error"] == "hermes_config_error"
 
+
+async def test_admin_gpt_live_voice_preview_wav_caching_and_restore() -> None:
+    import io
+    import wave
+
+    from hermes_voice_bridge.coordinator.session import VOICE_PREVIEW_TEXT
+    from hermes_voice_bridge.errors import VoiceConnectionError
+
+    hermes_secret = "hermes-preview-secret-777"
+    async with FakeHermesServer(token=hermes_secret) as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token=hermes_secret,
+            hermes_profile="home",
+            admin_token="admin-tok",
+        )
+        engine = _ControllableVoiceEngine()
+
+        # Make stub engine reflect FakeHermesServer's current voice and allow connect failures.
+        connect_fail_flag = {"fail": False}
+        orig_connect = engine.connect
+
+        async def _preflight_from_hermes() -> VoiceLiveStatus:
+            if engine.preflight_error is not None:
+                raise engine.preflight_error
+            cur_voice = hermes_srv.voice_live_status["engines"]["gpt-live"].get("voice", "")
+            return VoiceLiveStatus(
+                engines={
+                    "gpt-live": VoiceLiveEngineStatus(
+                        available=True,
+                        auth="subscription",
+                        source="ChatGPT subscription",
+                        model="gpt-live-1.1-codex",
+                        voice=cur_voice,
+                    )
+                }
+            )
+
+        async def _connect_with_toggle(
+            context: VoiceSessionContext | None = None,
+        ) -> LiveVoiceConnection:
+            if connect_fail_flag["fail"]:
+                raise VoiceConnectionError(f"boom {hermes_secret}")
+            return await orig_connect(context)
+
+        engine.check_preflight = _preflight_from_hermes  # type: ignore[method-assign]
+        engine.connect = _connect_with_toggle  # type: ignore[method-assign]
+
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, voice_engine=engine) as bridge:
+            headers = {"Authorization": "Bearer admin-tok"}
+            async with aiohttp.ClientSession() as http:
+                # Admin HTML includes preview button and audio element.
+                async with http.get(f"{bridge.base_url}/admin") as resp:
+                    assert resp.status == 200
+                    page_html = await resp.text()
+                    assert 'id="hermes-voice-preview-btn"' in page_html
+                    assert 'id="hermes-voice-preview-audio"' in page_html
+
+                # Unauthenticated preview rejected.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    json={"voice": "arbor"},
+                ) as resp:
+                    assert resp.status == 401
+
+                # Previewing "arbor" while Hermes is set to "sol": swaps to arbor, connects,
+                # restores sol, speaks VOICE_PREVIEW_TEXT, and returns valid 24kHz mono WAV.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    headers=headers,
+                    json={"voice": "arbor"},
+                ) as resp:
+                    assert resp.status == 200
+                    assert resp.headers["Content-Type"].startswith("audio/wav")
+                    assert resp.headers["X-Voice-Preview-Cached"] == "0"
+                    wav_bytes = await resp.read()
+
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    assert wf.getnchannels() == 1
+                    assert wf.getsampwidth() == 2
+                    assert wf.getframerate() == 24000
+                    assert wf.getnframes() > 0
+
+                assert len(engine.connections) == 1
+                assert engine.connections[0].speakable_texts == [(VOICE_PREVIEW_TEXT, None)]
+                assert engine.connections[0].is_connected is False
+                # Swapped to arbor, then immediately restored to sol.
+                voices_written = [
+                    u["body"]["config"]["voice"]["gpt_live"]["voice"]
+                    for u in hermes_srv.config_updates
+                ]
+                assert voices_written == ["arbor", "sol"]
+                assert hermes_srv.voice_live_status["engines"]["gpt-live"]["voice"] == "sol"
+
+                # Second preview of "arbor" is served from memory cache without reconnecting.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    headers=headers,
+                    json={"voice": "arbor"},
+                ) as resp:
+                    assert resp.status == 200
+                    assert resp.headers["X-Voice-Preview-Cached"] == "1"
+                    assert await resp.read() == wav_bytes
+                assert len(engine.connections) == 1
+                assert len(hermes_srv.config_updates) == 2
+
+                # Previewing currently active voice ("sol") does NOT mutate Hermes config.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    headers=headers,
+                    json={"voice": "sol"},
+                ) as resp:
+                    assert resp.status == 200
+                    assert resp.headers["X-Voice-Preview-Cached"] == "0"
+                assert len(hermes_srv.config_updates) == 2
+
+                # Unsupported voice rejected with 400.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    headers=headers,
+                    json={"voice": "cedar"},
+                ) as resp:
+                    assert resp.status == 400
+
+                # If connect() fails during preview of "vale", Hermes voice is still restored to "sol"
+                # and secret is never leaked.
+                connect_fail_flag["fail"] = True
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    headers=headers,
+                    json={"voice": "vale"},
+                ) as resp:
+                    assert resp.status == 502
+                    raw = await resp.text()
+                    assert hermes_secret not in raw
+                assert hermes_srv.voice_live_status["engines"]["gpt-live"]["voice"] == "sol"
+
+                # Subscription auth failure returns 503 without leaking secrets.
+                connect_fail_flag["fail"] = False
+                engine.preflight_error = SubscriptionAuthError(
+                    f"no subscription ({hermes_secret})"
+                )
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice/preview",
+                    headers=headers,
+                    json={"voice": "cove"},
+                ) as resp:
+                    assert resp.status == 503
+                    raw = await resp.text()
+                    assert hermes_secret not in raw
+
