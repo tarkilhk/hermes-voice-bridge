@@ -20,11 +20,16 @@ WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
+COPY hermes_voice_bridge/run.py /usr/local/bin/hermes-entrypoint.py
 
-RUN uv sync --frozen --no-dev && chown -R bridge:bridge /app
+RUN uv sync --frozen --no-dev \
+    && chmod 0755 /usr/local/bin/hermes-entrypoint.py \
+    && chown -R bridge:bridge /app
 
-USER bridge
+LABEL io.hass.type="addon" \
+      io.hass.name="Hermes Voice Bridge" \
+      io.hass.description="Headless full-duplex voice bridge connecting room speakers to Hermes Agent via ChatGPT subscription GPT-Live"
 
 EXPOSE 8765
 
-CMD ["hermes-voice-bridge"]
+ENTRYPOINT ["python3", "/usr/local/bin/hermes-entrypoint.py"]
