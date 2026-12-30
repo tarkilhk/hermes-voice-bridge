@@ -120,8 +120,9 @@ hermes_voice_bridge:
                     condition:
                       lambda: return wake_word == "stop" || wake_word == "Stop";
                     then:
-                      - lambda: |-
-                          id(hermes_bridge).trigger_hangup();
+                      - logger.log:
+                          level: DEBUG
+                          format: "Ignoring local Stop wake word outside active timer"
                     else:
                       - if:
                           condition:

@@ -90,7 +90,15 @@ class BridgeServer:
         self._owns_hermes = hermes_client is None
         self._hermes = hermes_client or HermesClient(config)
         self._voice_engine: VoiceEngine = voice_engine or GptLiveEngine(self._hermes, config)
-        self._room_provider: RoomSessionProvider = room_provider or RoomCoordinator.from_config(config)
+        rooms_state_path = (
+            Path(config.bridge_state_path).parent / "rooms.json"
+            if config.bridge_state_path
+            else None
+        )
+        self._room_provider: RoomSessionProvider = room_provider or RoomCoordinator.from_config(
+            config,
+            state_path=rooms_state_path,
+        )
         self._resilience_policy: ResiliencePolicy = (
             resilience_policy or VoiceResiliencePolicy(config=config)
         )

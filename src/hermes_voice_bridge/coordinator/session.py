@@ -793,15 +793,22 @@ class VoiceCoordinator:
             else:
                 updates["developer_persona"] = cleaned_persona
 
+        old_config = self._config
         new_config = replace(self._config, **updates) if updates else self._config
         self._config = new_config
         self._voice_preview_cache.clear()
 
-        hermes_updater = getattr(self._hermes, "update_config", None)
-        if callable(hermes_updater):
-            res = hermes_updater(new_config)
-            if asyncio.iscoroutine(res):
-                await res
+        connection_changed = (
+            new_config.hermes_base_url != old_config.hermes_base_url
+            or new_config.hermes_profile != old_config.hermes_profile
+            or new_config.hermes_session_token != old_config.hermes_session_token
+        )
+        if connection_changed:
+            hermes_updater = getattr(self._hermes, "update_config", None)
+            if callable(hermes_updater):
+                res = hermes_updater(new_config)
+                if asyncio.iscoroutine(res):
+                    await res
 
         engine_updater = getattr(self._voice_engine, "update_config", None)
         if callable(engine_updater):
@@ -2321,6 +2328,9 @@ class VoiceCoordinator:
                     call, session_id, expected_call_id=expected_call_id
                 ):
                     return
+                self._maybe_record_stored_session_id(
+                    call, session_id, submit_resp.get("stored_session_id")
+                )
                 exec_gen = submit_resp.get("execution_generation")
                 if isinstance(exec_gen, int):
                     call.active_execution_generation = exec_gen
@@ -2358,6 +2368,9 @@ class VoiceCoordinator:
                         continue
 
                     if ev.method == "session.info":
+                        self._maybe_record_stored_session_id(
+                            call, session_id, ev.params.get("stored_session_id")
+                        )
                         info_gen = ev.params.get("execution_generation")
                         if isinstance(info_gen, int) and (
                             call.active_execution_generation is None
@@ -2449,6 +2462,22 @@ class VoiceCoordinator:
                     if call.state == "thinking" and not call.assistant_streaming_started:
                         await self._set_state(call, "listening")
                         await self._policy.on_playback_done(ctrl)
+
+    def _maybe_record_stored_session_id(
+        self,
+        call: _ActiveCall,
+        runtime_session_id: str,
+        raw_stored_id: Any,
+    ) -> None:
+        if not isinstance(raw_stored_id, str) or not raw_stored_id.strip():
+            return
+        cleaned = raw_stored_id.strip()
+        handle = call.session_handle
+        if handle is not None and handle.stored_session_id != cleaned:
+            call.session_handle = replace(handle, stored_session_id=cleaned)
+        updater = getattr(self._room_provider, "update_stored_session_id", None)
+        if callable(updater):
+            updater(call.room_id, runtime_session_id, cleaned)
 
     async def _steer_active_delegation(self, call: _ActiveCall, aside: SettledAside) -> None:
         if call.session_handle is None or call.closed:

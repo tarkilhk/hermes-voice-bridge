@@ -33,6 +33,11 @@ static constexpr size_t UPLINK_CHUNK_BYTES = 1280;
 static constexpr size_t DOWNLINK_CHUNK_BYTES = 960;
 // Max inbound JSON control frame size
 static constexpr size_t MAX_TEXT_FRAME_BYTES = 4096;
+// Max queued outbound JSON control frames for dedicated TX task
+static constexpr size_t MAX_PENDING_TX_JSON = 32;
+// Generous WebSocket send timeout on the dedicated TX task so transient Wi-Fi/TCP
+// jitter during full-duplex audio never triggers esp_websocket_client_abort_connection()
+static constexpr uint32_t WS_TX_TIMEOUT_MS = 2000;
 // Quiet window after last downlink PCM chunk + empty speaker buffer before emitting playback_done
 static constexpr uint32_t PLAYBACK_DONE_SETTLE_MS = 350;
 // Safety timeout for onboarding wake-word verification mode
@@ -61,9 +66,15 @@ void HermesVoiceBridge::setup() {
       }
       if (!capture.data.empty() && this->uplink_ring_ != nullptr) {
         this->uplink_ring_->write(capture.data.data(), capture.data.size());
+        if (this->uplink_ring_->available() >= UPLINK_CHUNK_BYTES) {
+          this->notify_tx_();
+        }
       }
     });
   }
+
+  this->tx_sem_ = xSemaphoreCreateBinary();
+  this->start_ws_tx_task_();
 
   if (this->mww_ != nullptr) {
     this->refresh_active_wake_word_();
@@ -86,10 +97,9 @@ void HermesVoiceBridge::setup() {
 
       bool is_stop_word = (model_id == "stop" || wake_word == "stop" || wake_word == "Stop");
       if (is_stop_word) {
-        if (this->call_active_.load(std::memory_order_relaxed)) {
-          ESP_LOGI(TAG, "Local 'Stop' wake word -> hanging up active voice call");
-          this->trigger_hangup();
-        }
+        // Keep 'stop' strictly for Home Assistant timers (managed by voice-pe-base.yaml);
+        // never let the low-cutoff (0.50) Stop model hang up an active Hermes voice call.
+        this->wake_detected_callbacks_.call(wake_word);
         return;
       }
 
@@ -347,29 +357,68 @@ void HermesVoiceBridge::start_ws_client_() {
   ws_cfg.buffer_size = 4096;
   ws_cfg.task_stack = 6144;
 
-  this->ws_client_ = esp_websocket_client_init(&ws_cfg);
-  if (this->ws_client_ == nullptr) {
-    ESP_LOGE(TAG, "esp_websocket_client_init failed");
-    return;
-  }
-  esp_websocket_register_events(
-      this->ws_client_, WEBSOCKET_EVENT_ANY, &HermesVoiceBridge::ws_event_handler_, this);
-  esp_err_t err = esp_websocket_client_start(this->ws_client_);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "esp_websocket_client_start failed: %s", esp_err_to_name(err));
-    esp_websocket_client_destroy(this->ws_client_);
-    this->ws_client_ = nullptr;
+  {
+    std::lock_guard<std::mutex> ws_lock(this->ws_client_mutex_);
+    this->ws_client_ = esp_websocket_client_init(&ws_cfg);
+    if (this->ws_client_ == nullptr) {
+      ESP_LOGE(TAG, "esp_websocket_client_init failed");
+      return;
+    }
+    esp_websocket_register_events(
+        this->ws_client_, WEBSOCKET_EVENT_ANY, &HermesVoiceBridge::ws_event_handler_, this);
+    esp_err_t err = esp_websocket_client_start(this->ws_client_);
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "esp_websocket_client_start failed: %s", esp_err_to_name(err));
+      esp_websocket_client_destroy(this->ws_client_);
+      this->ws_client_ = nullptr;
+    }
   }
 }
 
 void HermesVoiceBridge::stop_ws_client_() {
+  this->ws_connected_.store(false, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(this->tx_mutex_);
+    this->pending_tx_json_.clear();
+  }
+  std::lock_guard<std::mutex> ws_lock(this->ws_client_mutex_);
   if (this->ws_client_ == nullptr) {
     return;
   }
-  this->ws_connected_.store(false, std::memory_order_relaxed);
   esp_websocket_client_stop(this->ws_client_);
   esp_websocket_client_destroy(this->ws_client_);
   this->ws_client_ = nullptr;
+}
+
+void HermesVoiceBridge::start_ws_tx_task_() {
+  if (this->ws_tx_task_ != nullptr) {
+    return;
+  }
+  BaseType_t ok = xTaskCreate(
+      &HermesVoiceBridge::ws_tx_task_entry_,
+      "hvb_ws_tx",
+      4096,
+      this,
+      4,
+      &this->ws_tx_task_);
+  if (ok != pdPASS) {
+    ESP_LOGE(TAG, "Failed to start WebSocket TX task");
+    this->ws_tx_task_ = nullptr;
+  }
+}
+
+void HermesVoiceBridge::ws_tx_task_entry_(void *arg) {
+  auto *self = static_cast<HermesVoiceBridge *>(arg);
+  if (self != nullptr) {
+    self->ws_tx_loop_();
+  }
+  vTaskDelete(nullptr);
+}
+
+void HermesVoiceBridge::notify_tx_() {
+  if (this->tx_sem_ != nullptr) {
+    xSemaphoreGive(this->tx_sem_);
+  }
 }
 
 void HermesVoiceBridge::ws_event_handler_(
@@ -452,6 +501,10 @@ void HermesVoiceBridge::loop() {
 
   if (this->ws_just_disconnected_.exchange(false, std::memory_order_relaxed)) {
     ESP_LOGW(TAG, "Disconnected from Hermes Voice Bridge");
+    {
+      std::lock_guard<std::mutex> lock(this->tx_mutex_);
+      this->pending_tx_json_.clear();
+    }
     this->end_call_local_(true);
     this->set_bridge_state_("offline");
   }
@@ -474,7 +527,6 @@ void HermesVoiceBridge::loop() {
     this->flush_playback_();
   }
 
-  this->pump_uplink_audio_();
   this->pump_downlink_audio_();
 
   const uint32_t now = millis();
@@ -488,11 +540,8 @@ void HermesVoiceBridge::loop() {
         this->mic_source_ != nullptr && this->mic_source_->is_running()) {
       this->mic_source_->stop();
     }
-    this->pump_uplink_audio_();
-    if (this->uplink_ring_ != nullptr) {
-      this->uplink_ring_->reset();
-    }
-    this->send_json_("{\"type\":\"local_capture_done\"}");
+    this->local_capture_finish_pending_.store(true, std::memory_order_relaxed);
+    this->notify_tx_();
     this->identify_callbacks_.call();
     this->send_telemetry_("idle");
   }
@@ -515,15 +564,13 @@ void HermesVoiceBridge::trigger_wake() {
 
   ESP_LOGI(TAG, "Wake triggered -> starting live voice call");
   this->flush_playback_();
-  if (this->uplink_ring_ != nullptr) {
-    this->uplink_ring_->reset();
-  }
-  this->call_active_.store(true, std::memory_order_relaxed);
-  if (this->mww_ != nullptr) {
-    if (auto *stop_model = this->mww_->get_model_by_id("stop")) {
-      stop_model->enable();
+  {
+    std::lock_guard<std::mutex> lock(this->uplink_read_mutex_);
+    if (this->uplink_ring_ != nullptr) {
+      this->uplink_ring_->reset();
     }
   }
+  this->call_active_.store(true, std::memory_order_relaxed);
   if (this->mic_source_ != nullptr && !this->mic_source_->is_running()) {
     this->mic_source_->start();
   }
@@ -574,16 +621,15 @@ void HermesVoiceBridge::report_wake_sensitivity(float sensitivity) {
 void HermesVoiceBridge::end_call_local_(bool reset_speaker) {
   this->call_active_.store(false, std::memory_order_relaxed);
   this->local_capture_mode_.store(false, std::memory_order_relaxed);
-  if (this->mww_ != nullptr) {
-    if (auto *stop_model = this->mww_->get_model_by_id("stop")) {
-      stop_model->disable();
-    }
-  }
+  this->local_capture_finish_pending_.store(false, std::memory_order_relaxed);
   if (this->mic_source_ != nullptr && this->mic_source_->is_running()) {
     this->mic_source_->stop();
   }
-  if (this->uplink_ring_ != nullptr) {
-    this->uplink_ring_->reset();
+  {
+    std::lock_guard<std::mutex> lock(this->uplink_read_mutex_);
+    if (this->uplink_ring_ != nullptr) {
+      this->uplink_ring_->reset();
+    }
   }
   if (reset_speaker) {
     this->flush_playback_();
@@ -601,32 +647,91 @@ void HermesVoiceBridge::flush_playback_() {
   this->playback_done_sent_ = true;
 }
 
-void HermesVoiceBridge::pump_uplink_audio_() {
-  bool capturing = this->call_active_.load(std::memory_order_relaxed) ||
-                   this->local_capture_mode_.load(std::memory_order_relaxed);
-  if (!this->ws_connected_.load(std::memory_order_relaxed) ||
-      !capturing ||
-      this->muted_.load(std::memory_order_relaxed) ||
-      this->uplink_ring_ == nullptr ||
-      this->ws_client_ == nullptr) {
-    return;
-  }
-
+void HermesVoiceBridge::ws_tx_loop_() {
   uint8_t buf[UPLINK_CHUNK_BYTES];
-  // Send up to 4 chunks per loop tick to drain pre-connect buffered speech swiftly
-  for (int i = 0; i < 4; ++i) {
-    if (this->uplink_ring_->available() < 320) {
-      break;
+  while (true) {
+    if (this->tx_sem_ != nullptr) {
+      xSemaphoreTake(this->tx_sem_, pdMS_TO_TICKS(20));
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(10));
     }
-    size_t read_len = this->uplink_ring_->read(buf, sizeof(buf), 0);
-    if (read_len == 0) {
-      break;
+
+    if (!this->ws_connected_.load(std::memory_order_relaxed)) {
+      continue;
     }
-    int sent = esp_websocket_client_send_bin(
-        this->ws_client_, reinterpret_cast<const char *>(buf), static_cast<int>(read_len), pdMS_TO_TICKS(50));
-    if (sent < 0) {
-      ESP_LOGW(TAG, "Failed to send uplink PCM frame (%zu bytes)", read_len);
-      break;
+
+    bool did_work = true;
+    while (did_work && this->ws_connected_.load(std::memory_order_relaxed)) {
+      did_work = false;
+
+      // 1. Prioritize outbound JSON control/telemetry frames (wake, hangup, playback_done, telemetry)
+      std::string json_frame;
+      {
+        std::lock_guard<std::mutex> lock(this->tx_mutex_);
+        if (!this->pending_tx_json_.empty()) {
+          json_frame = std::move(this->pending_tx_json_.front());
+          this->pending_tx_json_.pop_front();
+        }
+      }
+      if (!json_frame.empty()) {
+        did_work = true;
+        std::lock_guard<std::mutex> ws_lock(this->ws_client_mutex_);
+        if (this->ws_client_ != nullptr && this->ws_connected_.load(std::memory_order_relaxed)) {
+          int sent = esp_websocket_client_send_text(
+              this->ws_client_,
+              json_frame.c_str(),
+              static_cast<int>(json_frame.size()),
+              pdMS_TO_TICKS(WS_TX_TIMEOUT_MS));
+          if (sent < 0) {
+            ESP_LOGW(TAG, "Failed to send JSON frame (%zu bytes)", json_frame.size());
+            break;
+          }
+        }
+        continue;
+      }
+
+      // 2. Drain uplink PCM16 audio frames with a generous send timeout off the main loop thread
+      bool capturing = this->call_active_.load(std::memory_order_relaxed) ||
+                       this->local_capture_mode_.load(std::memory_order_relaxed);
+      bool draining_local = this->local_capture_finish_pending_.load(std::memory_order_relaxed);
+      if ((capturing || draining_local) &&
+          !this->muted_.load(std::memory_order_relaxed) &&
+          this->uplink_ring_ != nullptr) {
+        size_t read_len = 0;
+        {
+          std::lock_guard<std::mutex> read_lock(this->uplink_read_mutex_);
+          const size_t min_bytes = draining_local ? 2 : 320;
+          if (this->uplink_ring_->available() >= min_bytes) {
+            read_len = this->uplink_ring_->read(buf, sizeof(buf), 0);
+            read_len &= ~static_cast<size_t>(1);  // keep 16-bit sample alignment
+          }
+        }
+        if (read_len > 0) {
+          did_work = true;
+          std::lock_guard<std::mutex> ws_lock(this->ws_client_mutex_);
+          if (this->ws_client_ != nullptr && this->ws_connected_.load(std::memory_order_relaxed)) {
+            int sent = esp_websocket_client_send_bin(
+                this->ws_client_,
+                reinterpret_cast<const char *>(buf),
+                static_cast<int>(read_len),
+                pdMS_TO_TICKS(WS_TX_TIMEOUT_MS));
+            if (sent < 0) {
+              ESP_LOGW(TAG, "Failed to send uplink PCM frame (%zu bytes)", read_len);
+              break;
+            }
+          }
+          continue;
+        }
+        if (draining_local &&
+            this->local_capture_finish_pending_.exchange(false, std::memory_order_relaxed)) {
+          {
+            std::lock_guard<std::mutex> read_lock(this->uplink_read_mutex_);
+            this->uplink_ring_->reset();
+          }
+          this->send_json_("{\"type\":\"local_capture_done\"}");
+          did_work = true;
+        }
+      }
     }
   }
 }
@@ -686,11 +791,17 @@ void HermesVoiceBridge::pump_downlink_audio_() {
 }
 
 void HermesVoiceBridge::send_json_(const std::string &json_str) {
-  if (!this->ws_connected_.load(std::memory_order_relaxed) || this->ws_client_ == nullptr) {
+  if (!this->ws_connected_.load(std::memory_order_relaxed) || json_str.empty()) {
     return;
   }
-  esp_websocket_client_send_text(
-      this->ws_client_, json_str.c_str(), static_cast<int>(json_str.size()), pdMS_TO_TICKS(50));
+  {
+    std::lock_guard<std::mutex> lock(this->tx_mutex_);
+    if (this->pending_tx_json_.size() >= MAX_PENDING_TX_JSON) {
+      this->pending_tx_json_.pop_front();
+    }
+    this->pending_tx_json_.push_back(json_str);
+  }
+  this->notify_tx_();
 }
 
 void HermesVoiceBridge::send_telemetry_(const char *capture_mode_override) {
@@ -794,9 +905,13 @@ void HermesVoiceBridge::handle_inbound_json_(const std::string &raw) {
         uint32_t dur_ms = std::clamp<uint32_t>(root["duration_ms"] | 3500, 1000, 8000);
         if (active && !this->muted_.load(std::memory_order_relaxed) &&
             !this->call_active_.load(std::memory_order_relaxed)) {
-          if (this->uplink_ring_ != nullptr) {
-            this->uplink_ring_->reset();
+          {
+            std::lock_guard<std::mutex> lock(this->uplink_read_mutex_);
+            if (this->uplink_ring_ != nullptr) {
+              this->uplink_ring_->reset();
+            }
           }
+          this->local_capture_finish_pending_.store(false, std::memory_order_relaxed);
           this->identify_callbacks_.call();
           this->local_capture_end_ms_ = millis() + dur_ms;
           this->local_capture_mode_.store(true, std::memory_order_relaxed);
@@ -807,12 +922,16 @@ void HermesVoiceBridge::handle_inbound_json_(const std::string &raw) {
           ESP_LOGI(TAG, "Started local-only enrollment capture (%u ms)", static_cast<unsigned>(dur_ms));
         } else {
           this->local_capture_mode_.store(false, std::memory_order_relaxed);
+          this->local_capture_finish_pending_.store(false, std::memory_order_relaxed);
           if (!this->call_active_.load(std::memory_order_relaxed) &&
               this->mic_source_ != nullptr && this->mic_source_->is_running()) {
             this->mic_source_->stop();
           }
-          if (this->uplink_ring_ != nullptr) {
-            this->uplink_ring_->reset();
+          {
+            std::lock_guard<std::mutex> lock(this->uplink_read_mutex_);
+            if (this->uplink_ring_ != nullptr) {
+              this->uplink_ring_->reset();
+            }
           }
           this->send_telemetry_("idle");
         }

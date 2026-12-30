@@ -147,7 +147,7 @@ def _extract_str(mapping: Mapping[str, Any], key: str) -> str | None:
 
 def _extract_snapshot_messages(snapshot: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     """Extract stored transcript rows from a Hermes ``session.resume`` response."""
-    for key in ("messages", "transcript", "history"):
+    for key in ("messages", "transcript", "history", "items", "turns"):
         candidate = snapshot.get(key)
         if isinstance(candidate, list):
             return [row for row in candidate if isinstance(row, Mapping)]
@@ -155,7 +155,7 @@ def _extract_snapshot_messages(snapshot: Mapping[str, Any]) -> list[Mapping[str,
     for container_key in ("session", "snapshot"):
         nested = snapshot.get(container_key)
         if isinstance(nested, Mapping):
-            for key in ("messages", "transcript", "history"):
+            for key in ("messages", "transcript", "history", "items", "turns"):
                 candidate = nested.get(key)
                 if isinstance(candidate, list):
                     return [row for row in candidate if isinstance(row, Mapping)]
@@ -634,9 +634,36 @@ class RoomCoordinator:
 
         if state is not None and state.active_session_id is not None:
             if not self.is_session_expired(state.active_last_activity_at, now=now):
-                try:
-                    snapshot = await hermes.session_resume(state.active_session_id)
-                    runtime_sid = _extract_str(snapshot, "session_id") or state.active_session_id
+                resume_candidates: list[str] = [state.active_session_id]
+                cached_runtime = self._active_runtime_ids.get(room_id)
+                if cached_runtime and cached_runtime not in resume_candidates:
+                    resume_candidates.append(cached_runtime)
+
+                snapshot: dict[str, Any] | None = None
+                resumed_from_id = state.active_session_id
+                last_resume_exc: HermesRpcError | None = None
+                reconnected_once = False
+
+                for candidate_id in resume_candidates:
+                    try:
+                        snapshot = await hermes.session_resume(candidate_id)
+                        resumed_from_id = candidate_id
+                        break
+                    except HermesRpcError as exc:
+                        last_resume_exc = exc
+                        if not reconnected_once and not hermes.is_ws_connected:
+                            reconnected_once = True
+                            try:
+                                await hermes.connect()
+                                snapshot = await hermes.session_resume(candidate_id)
+                                resumed_from_id = candidate_id
+                                last_resume_exc = None
+                                break
+                            except HermesRpcError as retry_exc:
+                                last_resume_exc = retry_exc
+
+                if snapshot is not None:
+                    runtime_sid = _extract_str(snapshot, "session_id") or resumed_from_id
                     stored_sid = (
                         _extract_str(snapshot, "stored_session_id") or state.active_session_id
                     )
@@ -668,14 +695,14 @@ class RoomCoordinator:
                         voice_history=history,
                         metadata=metadata,
                     )
-                except HermesRpcError as exc:
-                    logger.info(
-                        "Stored Room conversation %s for room %s could not be resumed (%s); "
-                        "starting fresh conversation",
-                        state.active_session_id,
-                        room_id,
-                        exc,
-                    )
+
+                logger.warning(
+                    "Stored Room conversation %s for room %s could not be resumed (%s); "
+                    "starting fresh conversation",
+                    state.active_session_id,
+                    room_id,
+                    last_resume_exc,
+                )
             else:
                 detach_id = self._active_runtime_ids.get(room_id) or state.active_session_id
                 try:
@@ -737,6 +764,26 @@ class RoomCoordinator:
             voice_history=[],
             metadata=metadata,
         )
+
+    def update_stored_session_id(
+        self,
+        room_id: str,
+        runtime_session_id: str,
+        stored_session_id: str,
+    ) -> None:
+        """Promote a room's tracked ID to the durable ``stored_session_id`` once Hermes persists it."""
+        cleaned_stored = stored_session_id.strip() if isinstance(stored_session_id, str) else ""
+        if not cleaned_stored:
+            return
+        state = self._rooms.get(room_id)
+        if state is None or not self._matches_active_session(room_id, state, runtime_session_id):
+            return
+        if state.active_session_id == cleaned_stored:
+            return
+        state.active_session_id = cleaned_stored
+        if runtime_session_id:
+            self._active_runtime_ids[room_id] = runtime_session_id
+        self._save_state()
 
     async def on_activity(
         self,

@@ -1108,4 +1108,109 @@ async def test_admin_hangup_endpoint_ends_active_call() -> None:
                 assert client.current_state == "idle"
 
 
+async def test_bridge_server_persists_room_sessions_across_restart(tmp_path: Any) -> None:
+    """BridgeServer with bridge_state_path MUST persist rooms.json and resume the same Hermes
+    session after a full server restart instead of starting a new conversation."""
+    state_path = tmp_path / "state.json"
+    async with FakeHermesServer(token="persist-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="persist-tok",
+            bridge_state_path=str(state_path),
+            room_inactivity_timeout_s=1800.0,
+        )
+        # First BridgeServer instance creates a Living Room conversation.
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, delegation_settle_s=0.04) as bridge1:
+            async with SimulatedRoomClient(bridge1.base_url, "Living Room") as client1:
+                await client1.wake()
+                await client1.wait_for_state("listening")
+                peer1 = hermes_srv.last_peer
+                assert peer1 is not None
+                peer1.emit_transcript_and_delegation(["Count my wine bottles"], delegation_id="del_1")
+                await client1.wait_for_control(
+                    "transcript",
+                    predicate=lambda f: f.get("speaker") == "assistant",
+                    timeout_s=5.0,
+                )
+                await client1.hangup()
+                await client1.wait_for_control("session_ended", timeout_s=3.0)
+
+        assert (tmp_path / "rooms.json").is_file()
+
+        # Brand-new BridgeServer instance (simulating HAOS add-on restart) MUST resume it!
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, delegation_settle_s=0.04) as bridge2:
+            async with SimulatedRoomClient(bridge2.base_url, "Living Room") as client2:
+                await client2.wake()
+                await client2.wait_for_state("listening")
+                peer2 = hermes_srv.last_peer
+                assert peer2 is not None
+                peer2.emit_transcript_and_delegation(["Which bottle is best?"], delegation_id="del_2")
+                await client2.wait_for_control(
+                    "transcript",
+                    predicate=lambda f: f.get("speaker") == "assistant",
+                    timeout_s=5.0,
+                )
+                await client2.hangup()
+                await client2.wait_for_control("session_ended", timeout_s=3.0)
+
+        create_calls = [p for m, p in hermes_srv.ws_rpc_calls if m == "session.create"]
+        resume_calls = [p for m, p in hermes_srv.ws_rpc_calls if m == "session.resume"]
+        assert len(create_calls) == 1
+        assert len(resume_calls) == 1
+        assert len(hermes_srv.submitted_prompts) == 2
+        assert (
+            hermes_srv.submitted_prompts[0]["session_id"]
+            == hermes_srv.submitted_prompts[1]["session_id"]
+        )
+
+
+async def test_room_coordinator_retries_resume_after_ws_drop_and_tracks_stored_session_id(
+    tmp_path: Any,
+) -> None:
+    """Transient WS disconnect on session.resume reconnects and retries before ever creating
+    a new session, and update_stored_session_id persists durable IDs emitted post-create."""
+    rooms_file = tmp_path / "rooms.json"
+    rooms = RoomCoordinator(inactivity_timeout_s=1800.0, state_path=rooms_file)
+
+    async with FakeHermesServer(token="res-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(hermes_base_url=hermes_srv.base_url, hermes_session_token="res-tok")
+        async with HermesClient(cfg) as hermes:
+            h1 = await rooms.resolve_session(hermes, "Living Room", device_id="vpe-lr")
+            assert h1.resumed is False
+            # Simulate Hermes WS dropping right before the next wake's session_resume.
+            await hermes._close_ws()
+            assert not hermes.is_ws_connected
+
+            h2 = await rooms.resolve_session(hermes, "Living Room", device_id="vpe-lr")
+            assert h2.resumed is True
+            assert h2.stored_session_id == h1.stored_session_id
+
+            # Promoting stored_session_id updates in-memory and on-disk state.
+            rooms.update_stored_session_id("Living Room", h2.hermes_session_id, "durable-sid-999")
+            reloaded = RoomCoordinator(inactivity_timeout_s=1800.0, state_path=rooms_file)
+            st = reloaded.get_room_state("Living Room")
+            assert st is not None
+            assert st.active_session_id == "durable-sid-999"
+
+        create_calls = [p for m, p in hermes_srv.ws_rpc_calls if m == "session.create"]
+        assert len(create_calls) == 1
+
+
+async def test_updating_developer_persona_does_not_drop_hermes_ws() -> None:
+    """Editing Voice instructions alone must NOT tear down the live Hermes gateway WebSocket."""
+    async with FakeHermesServer(token="pers-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(hermes_base_url=hermes_srv.base_url, hermes_session_token="pers-tok")
+        async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
+            await bridge.hermes.connect()
+            assert bridge.hermes.is_ws_connected
+            ws_before = bridge.hermes._ws
+
+            await bridge.coordinator.update_hermes_settings(
+                developer_persona="Speak concisely like Alfred."
+            )
+            assert bridge.hermes.is_ws_connected
+            assert bridge.hermes._ws is ws_before
+
+
+
 

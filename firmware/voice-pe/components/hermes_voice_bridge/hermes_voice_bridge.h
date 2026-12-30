@@ -13,6 +13,9 @@
 #include <string>
 
 #include <esp_websocket_client.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include "esphome/components/micro_wake_word/micro_wake_word.h"
 #include "esphome/components/microphone/microphone_source.h"
@@ -78,6 +81,10 @@ class HermesVoiceBridge : public Component {
 
   void start_ws_client_();
   void stop_ws_client_();
+  void start_ws_tx_task_();
+  static void ws_tx_task_entry_(void *arg);
+  void ws_tx_loop_();
+  void notify_tx_();
   std::string build_ws_uri_() const;
   std::string build_http_url_(const std::string &path) const;
   static std::string url_encode_(const std::string &value);
@@ -97,7 +104,6 @@ class HermesVoiceBridge : public Component {
   void set_bridge_state_(const std::string &new_state);
   void end_call_local_(bool reset_speaker);
   void flush_playback_();
-  void pump_uplink_audio_();
   void pump_downlink_audio_();
 
   std::string bridge_url_{};
@@ -114,6 +120,13 @@ class HermesVoiceBridge : public Component {
   std::unique_ptr<ring_buffer::RingBuffer> downlink_ring_{};
 
   esp_websocket_client_handle_t ws_client_{nullptr};
+  TaskHandle_t ws_tx_task_{nullptr};
+  SemaphoreHandle_t tx_sem_{nullptr};
+  std::mutex ws_client_mutex_{};
+  std::mutex tx_mutex_{};
+  std::mutex uplink_read_mutex_{};
+  std::deque<std::string> pending_tx_json_{};
+  std::atomic<bool> local_capture_finish_pending_{false};
   std::atomic<bool> ws_connected_{false};
   std::atomic<bool> ws_just_connected_{false};
   std::atomic<bool> ws_just_disconnected_{false};
