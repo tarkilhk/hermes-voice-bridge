@@ -51,6 +51,34 @@ def _json_error(status: int, error: str, message: str) -> web.Response:
     )
 
 
+def render_admin_index(
+    request: web.Request,
+    *,
+    static_dir: Path = ADMIN_STATIC_DIR,
+) -> web.StreamResponse:
+    """Serve the local admin UI HTML, rewriting asset/API paths when behind HA Ingress."""
+    index_path = static_dir / "index.html"
+    if not index_path.is_file():
+        raise web.HTTPNotFound(text="Admin UI not found")
+    raw_ingress = request.headers.get("X-Ingress-Path", "").strip().rstrip("/")
+    if (
+        raw_ingress
+        and ".." not in raw_ingress
+        and _SAFE_INGRESS_PATH_RE.fullmatch(raw_ingress)
+    ):
+        safe_prefix = html.escape(raw_ingress, quote=True)
+        body = index_path.read_text(encoding="utf-8")
+        body = body.replace(
+            "</head>",
+            f'  <meta name="hvb-base-path" content="{safe_prefix}" />\n</head>',
+            1,
+        )
+        body = body.replace('"/admin/static/', f'"{safe_prefix}/admin/static/')
+        body = body.replace('"/api/admin/', f'"{safe_prefix}/api/admin/')
+        return web.Response(text=body, content_type="text/html")
+    return web.FileResponse(index_path)
+
+
 def mount_admin_routes(
     app: web.Application,
     *,
@@ -71,26 +99,7 @@ def mount_admin_routes(
     registry = coordinator.device_registry
 
     async def handle_admin_index(request: web.Request) -> web.StreamResponse:
-        index_path = static_dir / "index.html"
-        if not index_path.is_file():
-            raise web.HTTPNotFound(text="Admin UI not found")
-        raw_ingress = request.headers.get("X-Ingress-Path", "").strip().rstrip("/")
-        if (
-            raw_ingress
-            and ".." not in raw_ingress
-            and _SAFE_INGRESS_PATH_RE.fullmatch(raw_ingress)
-        ):
-            safe_prefix = html.escape(raw_ingress, quote=True)
-            body = index_path.read_text(encoding="utf-8")
-            body = body.replace(
-                "</head>",
-                f'  <meta name="hvb-base-path" content="{safe_prefix}" />\n</head>',
-                1,
-            )
-            body = body.replace('"/admin/static/', f'"{safe_prefix}/admin/static/')
-            body = body.replace('"/api/admin/', f'"{safe_prefix}/api/admin/')
-            return web.Response(text=body, content_type="text/html")
-        return web.FileResponse(index_path)
+        return render_admin_index(request, static_dir=static_dir)
 
     async def handle_auth_login(request: web.Request) -> web.Response:
         if not auth_mgr.is_configured:

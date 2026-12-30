@@ -11,7 +11,7 @@ from aiohttp import WSMsgType, web
 
 from hermes_voice_bridge.admin.auth import AdminAuthManager
 from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
-from hermes_voice_bridge.admin.routes import mount_admin_routes
+from hermes_voice_bridge.admin.routes import mount_admin_routes, render_admin_index
 from hermes_voice_bridge.coordinator.session import VoiceCoordinator
 from hermes_voice_bridge.voice.audio import (
     AUDIO_SAMPLE_RATE,
@@ -109,7 +109,9 @@ def create_room_app(
             }
         )
 
-    async def handle_index(_: web.Request) -> web.StreamResponse:
+    async def handle_index(request: web.Request) -> web.StreamResponse:
+        if request.headers.get("X-Ingress-Path"):
+            return render_admin_index(request)
         index_path = static_dir / "index.html"
         if not index_path.is_file():
             raise web.HTTPNotFound(text="Simulator UI not found")

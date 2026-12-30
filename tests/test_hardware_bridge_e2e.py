@@ -427,16 +427,17 @@ async def test_admin_ui_ha_ingress_path_rewriting_and_origin_guard() -> None:
         async with BridgeServer(config, port=0, voice_engine=_HardwareStubEngine()) as server:
             async with aiohttp.ClientSession() as session:
                 ingress_prefix = "/api/hassio_ingress/abc123_XYZ"
-                async with session.get(
-                    f"{server.base_url}/admin",
-                    headers={"X-Ingress-Path": ingress_prefix},
-                ) as resp:
-                    assert resp.status == 200
-                    body = await resp.text()
-                    assert f'<meta name="hvb-base-path" content="{ingress_prefix}" />' in body
-                    assert f'"{ingress_prefix}/admin/static/app.js"' in body
-                    assert f'"{ingress_prefix}/admin/static/styles.css"' in body
-                    assert f'"{ingress_prefix}/api/admin/auth/login"' in body
+                for path in ("/", "/admin"):
+                    async with session.get(
+                        f"{server.base_url}{path}",
+                        headers={"X-Ingress-Path": ingress_prefix},
+                    ) as resp:
+                        assert resp.status == 200
+                        body = await resp.text()
+                        assert f'<meta name="hvb-base-path" content="{ingress_prefix}" />' in body
+                        assert f'"{ingress_prefix}/admin/static/app.js"' in body
+                        assert f'"{ingress_prefix}/admin/static/styles.css"' in body
+                        assert f'"{ingress_prefix}/api/admin/auth/login"' in body
 
                 # Malicious / traversal X-Ingress-Path is ignored cleanly.
                 async with session.get(
