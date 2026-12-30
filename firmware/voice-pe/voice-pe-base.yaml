@@ -45,6 +45,9 @@ safe_mode:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  # Voice PE is USB-powered; disable Wi-Fi modem sleep so full-duplex PCM frames
+  # don't stall behind 50-75 ms DTIM beacon jitter.
+  power_save_mode: none
   # Fallback hotspot if Wi-Fi credentials ever fail so OTA recovery works without USB.
   ap:
     ssid: "${friendly_name} Recovery"
@@ -55,19 +58,16 @@ api:
   encryption:
     key: ${api_encryption_key}
 
-# Add a dedicated mixer channel + 48 kHz resampler for full-duplex Hermes audio
-# so Home Assistant announcements and Sendspin media_player coexist cleanly.
+# Add a dedicated 48 kHz mixer channel for full-duplex Hermes audio so Home
+# Assistant announcements and Sendspin media_player coexist cleanly. Feeding
+# 48 kHz mono PCM16 directly from the bridge bypasses ESPHome's priority-1
+# on-device resampler task, saving ~20 KB internal RAM and avoiding jitter drops.
 speaker:
   - id: !extend mixing_speaker
     source_speakers:
       - id: hermes_mixing_input
+        buffer_duration: 250ms
         timeout: never
-
-  - platform: resampler
-    id: hermes_resampling_speaker
-    output_speaker: hermes_mixing_input
-    sample_rate: 48000
-    bits_per_sample: 16
 
 # Runtime-editable Bridge URL exposed in Home Assistant (persisted in flash).
 # Change this in HA when moving the bridge from a dev box to the HAOS RPi Add-on
@@ -103,7 +103,7 @@ hermes_voice_bridge:
     microphone: i2s_mics
     channels: 0
     bits_per_sample: 16
-  speaker: hermes_resampling_speaker
+  speaker: hermes_mixing_input
   micro_wake_word: mww
   on_wake_detected:
     - if:

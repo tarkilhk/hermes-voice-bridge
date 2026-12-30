@@ -1710,7 +1710,7 @@ class VoiceCoordinator:
         if voice_conn is None:
             return
         silence_peak_threshold = 128  # ~ -48 dBFS; gates WebRTC Opus comfort noise & zero frames
-        hangover_frames = 10  # 200 ms at 20 ms/frame so soft tails are never clipped
+        hangover_frames = 20  # 400 ms at 20 ms/frame so natural intra-sentence pauses & soft tails are never clipped
         fallback_playback_done_s = 2.0
         remaining_hangover = 0
         had_active_audio = False

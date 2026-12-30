@@ -935,14 +935,27 @@ async def test_downlink_audio_silence_gate_drops_idle_zero_frames_keeps_speech_a
                 await asyncio.sleep(0.15)
                 assert client.total_received_audio_bytes == 0
 
-                # Push 2 non-silent frames followed by 20 zero frames -> 2 speech + 10 hangover = 12 frames.
+                # Push 2 non-silent frames followed by 30 zero frames -> 2 speech + 20 hangover = 22 frames.
                 tone_frame = generate_pcm16_tone(duration_ms=20, frequency_hz=440.0, amplitude=0.25)
                 out_q.put_nowait(tone_frame)
                 out_q.put_nowait(tone_frame)
-                for _ in range(20):
+                for _ in range(30):
                     out_q.put_nowait(zero_frame)
-                await asyncio.sleep(0.2)
-                assert client.total_received_audio_bytes == 12 * frame_bytes
+                await asyncio.sleep(0.25)
+                assert client.total_received_audio_bytes == 22 * frame_bytes
+
+                # A natural 300 ms intra-sentence pause (15 silent frames < 20 hangover)
+                # must pass through continuously without chopping the stream, followed by
+                # 20 hangover frames after the trailing speech frame (1 + 15 + 1 + 20 = 37).
+                before_pause = client.total_received_audio_bytes
+                out_q.put_nowait(tone_frame)
+                for _ in range(15):
+                    out_q.put_nowait(zero_frame)
+                out_q.put_nowait(tone_frame)
+                for _ in range(30):
+                    out_q.put_nowait(zero_frame)
+                await asyncio.sleep(0.25)
+                assert client.total_received_audio_bytes - before_pause == 37 * frame_bytes
 
                 await client.hangup()
                 await client.wait_for_control("session_ended")

@@ -85,6 +85,10 @@ class HermesVoiceBridge : public Component {
   static void ws_tx_task_entry_(void *arg);
   void ws_tx_loop_();
   void notify_tx_();
+  void start_audio_playback_task_();
+  static void audio_playback_task_entry_(void *arg);
+  void audio_playback_loop_();
+  void notify_playback_();
   std::string build_ws_uri_() const;
   std::string build_http_url_(const std::string &path) const;
   static std::string url_encode_(const std::string &value);
@@ -104,7 +108,6 @@ class HermesVoiceBridge : public Component {
   void set_bridge_state_(const std::string &new_state);
   void end_call_local_(bool reset_speaker);
   void flush_playback_();
-  void pump_downlink_audio_();
 
   std::string bridge_url_{};
   std::string device_id_{"voice-pe"};
@@ -122,9 +125,12 @@ class HermesVoiceBridge : public Component {
   esp_websocket_client_handle_t ws_client_{nullptr};
   TaskHandle_t ws_tx_task_{nullptr};
   SemaphoreHandle_t tx_sem_{nullptr};
+  TaskHandle_t audio_playback_task_{nullptr};
+  SemaphoreHandle_t rx_audio_sem_{nullptr};
   std::mutex ws_client_mutex_{};
   std::mutex tx_mutex_{};
   std::mutex uplink_read_mutex_{};
+  std::mutex downlink_mutex_{};
   std::deque<std::string> pending_tx_json_{};
   std::atomic<bool> local_capture_finish_pending_{false};
   std::atomic<bool> ws_connected_{false};
@@ -136,8 +142,11 @@ class HermesVoiceBridge : public Component {
   std::atomic<bool> flush_requested_{false};
   std::atomic<uint32_t> last_downlink_ms_{0};
 
-  bool playback_active_{false};
-  bool playback_done_sent_{true};
+  uint8_t ws_rx_opcode_{0};
+  uint8_t downlink_odd_byte_{0};
+  bool downlink_odd_valid_{false};
+  uint32_t downlink_first_rx_ms_{0};
+  uint8_t downlink_pending_buf_[1920]{};
   bool wake_test_mode_{false};
   uint32_t wake_test_started_ms_{0};
   std::atomic<bool> local_capture_mode_{false};

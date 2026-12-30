@@ -25,12 +25,19 @@ static const char *const TAG = "hermes_voice_bridge";
 
 // 96 KB PSRAM uplink ring buffer (~3.0 s of 16 kHz mono 16-bit PCM for one-breath wake)
 static constexpr size_t UPLINK_RING_BYTES = 96 * 1024;
-// 192 KB PSRAM downlink ring buffer (~4.0 s of 24 kHz mono 16-bit PCM reply audio)
-static constexpr size_t DOWNLINK_RING_BYTES = 192 * 1024;
+// Downlink audio format: 48 kHz mono 16-bit PCM (matches Voice PE I2S/mixer directly,
+// bypassing on-device priority-1 FIR resampling and saving ~20 KB internal RAM)
+static constexpr uint32_t DOWNLINK_SAMPLE_RATE = 48000;
+// 256 KB PSRAM downlink ring buffer (~2.73 s of 48 kHz mono 16-bit PCM reply audio)
+static constexpr size_t DOWNLINK_RING_BYTES = 256 * 1024;
 // Uplink chunk size: 40 ms @ 16 kHz mono PCM16 = 1280 bytes
 static constexpr size_t UPLINK_CHUNK_BYTES = 1280;
-// Downlink chunk size: 20 ms @ 24 kHz mono PCM16 = 960 bytes
-static constexpr size_t DOWNLINK_CHUNK_BYTES = 960;
+// Downlink chunk size: 20 ms @ 48 kHz mono PCM16 = 1920 bytes
+static constexpr size_t DOWNLINK_CHUNK_BYTES = 1920;
+// Jitter pre-buffer before starting each utterance: 80 ms @ 48 kHz mono PCM16 = 7680 bytes
+static constexpr size_t DOWNLINK_PREBUFFER_BYTES = 7680;
+// Max wait while pre-buffering so very short replies (< 80 ms) play without delay
+static constexpr uint32_t DOWNLINK_PREBUFFER_MAX_WAIT_MS = 100;
 // Max inbound JSON control frame size
 static constexpr size_t MAX_TEXT_FRAME_BYTES = 4096;
 // Max queued outbound JSON control frames for dedicated TX task
@@ -38,8 +45,10 @@ static constexpr size_t MAX_PENDING_TX_JSON = 32;
 // Generous WebSocket send timeout on the dedicated TX task so transient Wi-Fi/TCP
 // jitter during full-duplex audio never triggers esp_websocket_client_abort_connection()
 static constexpr uint32_t WS_TX_TIMEOUT_MS = 2000;
-// Quiet window after last downlink PCM chunk + empty speaker buffer before emitting playback_done
-static constexpr uint32_t PLAYBACK_DONE_SETTLE_MS = 350;
+// Quiet window after last downlink PCM chunk + played-out speaker before emitting playback_done
+static constexpr uint32_t PLAYBACK_DONE_SETTLE_MS = 450;
+// Failsafe quiet window if speaker_->is_played_out() never settles
+static constexpr uint32_t PLAYBACK_DONE_FAILSAFE_MS = 1500;
 // Safety timeout for onboarding wake-word verification mode
 static constexpr uint32_t WAKE_TEST_TIMEOUT_MS = 90000;
 // Maximum runtime-downloaded TFLite model size (512 KB)
@@ -75,6 +84,12 @@ void HermesVoiceBridge::setup() {
 
   this->tx_sem_ = xSemaphoreCreateBinary();
   this->start_ws_tx_task_();
+
+  if (this->speaker_ != nullptr) {
+    this->speaker_->set_audio_stream_info(audio::AudioStreamInfo(16, 1, DOWNLINK_SAMPLE_RATE));
+  }
+  this->rx_audio_sem_ = xSemaphoreCreateBinary();
+  this->start_audio_playback_task_();
 
   if (this->mww_ != nullptr) {
     this->refresh_active_wake_word_();
@@ -178,7 +193,7 @@ std::string HermesVoiceBridge::build_ws_uri_() const {
     return base;
   }
   return base + "/ws/device/" + url_encode_(this->device_id_) +
-         "?name=" + url_encode_(this->display_name_) + "&in_rate=16000&out_rate=24000";
+         "?name=" + url_encode_(this->display_name_) + "&in_rate=16000&out_rate=48000";
 }
 
 std::string HermesVoiceBridge::build_http_url_(const std::string &path) const {
@@ -421,6 +436,37 @@ void HermesVoiceBridge::notify_tx_() {
   }
 }
 
+void HermesVoiceBridge::start_audio_playback_task_() {
+  if (this->audio_playback_task_ != nullptr) {
+    return;
+  }
+  BaseType_t ok = xTaskCreate(
+      &HermesVoiceBridge::audio_playback_task_entry_,
+      "hvb_audio_play",
+      4096,
+      this,
+      6,
+      &this->audio_playback_task_);
+  if (ok != pdPASS) {
+    ESP_LOGE(TAG, "Failed to start audio playback task");
+    this->audio_playback_task_ = nullptr;
+  }
+}
+
+void HermesVoiceBridge::audio_playback_task_entry_(void *arg) {
+  auto *self = static_cast<HermesVoiceBridge *>(arg);
+  if (self != nullptr) {
+    self->audio_playback_loop_();
+  }
+  vTaskDelete(nullptr);
+}
+
+void HermesVoiceBridge::notify_playback_() {
+  if (this->rx_audio_sem_ != nullptr) {
+    xSemaphoreGive(this->rx_audio_sem_);
+  }
+}
+
 void HermesVoiceBridge::ws_event_handler_(
     void *handler_args, esp_event_base_t /*base*/, int32_t event_id, void *event_data) {
   auto *self = static_cast<HermesVoiceBridge *>(handler_args);
@@ -434,6 +480,7 @@ void HermesVoiceBridge::handle_ws_event_(int32_t event_id, esp_websocket_event_d
     case WEBSOCKET_EVENT_CONNECTED:
       this->ws_connected_.store(true, std::memory_order_relaxed);
       this->ws_just_connected_.store(true, std::memory_order_relaxed);
+      this->ws_rx_opcode_ = 0;
       this->text_rx_accum_.clear();
       break;
 
@@ -441,22 +488,59 @@ void HermesVoiceBridge::handle_ws_event_(int32_t event_id, esp_websocket_event_d
     case WEBSOCKET_EVENT_CLOSED:
       this->ws_connected_.store(false, std::memory_order_relaxed);
       this->ws_just_disconnected_.store(true, std::memory_order_relaxed);
+      this->ws_rx_opcode_ = 0;
       this->text_rx_accum_.clear();
       break;
 
-    case WEBSOCKET_EVENT_DATA:
+    case WEBSOCKET_EVENT_DATA: {
       if (data == nullptr || data->data_len <= 0 || data->data_ptr == nullptr) {
         break;
       }
-      if (data->op_code == 0x02) {
-        // Binary frame: 24 kHz mono PCM16 downlink audio from GPT-Live via bridge
-        if (this->downlink_ring_ != nullptr) {
-          this->downlink_ring_->write(data->data_ptr, static_cast<size_t>(data->data_len));
-          this->last_downlink_ms_.store(millis(), std::memory_order_relaxed);
+      uint8_t effective_opcode = data->op_code;
+      if (data->op_code != 0x00) {
+        this->ws_rx_opcode_ = data->op_code;
+      } else {
+        effective_opcode = this->ws_rx_opcode_;
+      }
+
+      if (effective_opcode == 0x02) {
+        // Binary frame: 48 kHz mono PCM16 downlink audio from GPT-Live via bridge.
+        // Maintain strict 2-byte sample alignment across TCP splits and never discard odd bytes.
+        const auto *src = reinterpret_cast<const uint8_t *>(data->data_ptr);
+        size_t len = static_cast<size_t>(data->data_len);
+        const uint32_t now = millis();
+        {
+          std::lock_guard<std::mutex> lock(this->downlink_mutex_);
+          if (this->downlink_ring_ != nullptr && len > 0) {
+            if (data->op_code == 0x02 && data->payload_offset == 0) {
+              // Each bridge WS binary frame starts on a clean 16-bit sample boundary.
+              this->downlink_odd_valid_ = false;
+            }
+            if (this->downlink_odd_valid_) {
+              uint8_t pair[2] = {this->downlink_odd_byte_, src[0]};
+              this->downlink_odd_valid_ = false;
+              src += 1;
+              len -= 1;
+              this->downlink_ring_->write(pair, 2);
+            }
+            size_t even_len = len & ~static_cast<size_t>(1);
+            if (even_len > 0) {
+              this->downlink_ring_->write(src, even_len);
+            }
+            if ((len & 1U) != 0U) {
+              this->downlink_odd_byte_ = src[even_len];
+              this->downlink_odd_valid_ = true;
+            }
+            if (this->downlink_first_rx_ms_ == 0) {
+              this->downlink_first_rx_ms_ = now;
+            }
+            this->last_downlink_ms_.store(now, std::memory_order_relaxed);
+          }
         }
-      } else if (data->op_code == 0x01 || data->op_code == 0x00) {
+        this->notify_playback_();
+      } else if (effective_opcode == 0x01) {
         // Text JSON control frame (handles fragmented payloads up to MAX_TEXT_FRAME_BYTES)
-        if (data->payload_offset == 0) {
+        if (data->op_code == 0x01 && data->payload_offset == 0) {
           this->text_rx_accum_.clear();
         }
         if (this->text_rx_accum_.size() + static_cast<size_t>(data->data_len) <= MAX_TEXT_FRAME_BYTES) {
@@ -473,6 +557,7 @@ void HermesVoiceBridge::handle_ws_event_(int32_t event_id, esp_websocket_event_d
         }
       }
       break;
+    }
 
     case WEBSOCKET_EVENT_ERROR:
       ESP_LOGW(TAG, "WebSocket transport error");
@@ -522,12 +607,6 @@ void HermesVoiceBridge::loop() {
     }
     this->handle_inbound_json_(raw);
   }
-
-  if (this->flush_requested_.exchange(false, std::memory_order_relaxed)) {
-    this->flush_playback_();
-  }
-
-  this->pump_downlink_audio_();
 
   const uint32_t now = millis();
   if (this->wake_test_mode_ && (now - this->wake_test_started_ms_) >= WAKE_TEST_TIMEOUT_MS) {
@@ -633,18 +712,25 @@ void HermesVoiceBridge::end_call_local_(bool reset_speaker) {
   }
   if (reset_speaker) {
     this->flush_playback_();
+  } else {
+    this->notify_playback_();
   }
 }
 
 void HermesVoiceBridge::flush_playback_() {
-  if (this->downlink_ring_ != nullptr) {
-    this->downlink_ring_->reset();
+  {
+    std::lock_guard<std::mutex> lock(this->downlink_mutex_);
+    if (this->downlink_ring_ != nullptr) {
+      this->downlink_ring_->reset();
+    }
+    this->downlink_odd_valid_ = false;
+    this->downlink_first_rx_ms_ = 0;
   }
+  this->flush_requested_.store(true, std::memory_order_release);
   if (this->speaker_ != nullptr && !this->speaker_->is_stopped()) {
     this->speaker_->stop();
   }
-  this->playback_active_ = false;
-  this->playback_done_sent_ = true;
+  this->notify_playback_();
 }
 
 void HermesVoiceBridge::ws_tx_loop_() {
@@ -736,56 +822,143 @@ void HermesVoiceBridge::ws_tx_loop_() {
   }
 }
 
-void HermesVoiceBridge::pump_downlink_audio_() {
-  if (this->downlink_ring_ == nullptr || this->speaker_ == nullptr) {
-    return;
-  }
+void HermesVoiceBridge::audio_playback_loop_() {
+  size_t pending_len = 0;
+  size_t pending_offset = 0;
+  bool prebuffering = true;
+  bool playback_active = false;
+  bool playback_done_sent = true;
 
-  const size_t avail = this->downlink_ring_->available();
-  if (avail > 0) {
-    if (this->speaker_->is_stopped()) {
-      this->speaker_->set_audio_stream_info(audio::AudioStreamInfo(16, 1, 24000));
-      this->speaker_->start();
-    }
-    this->playback_active_ = true;
-    this->playback_done_sent_ = false;
-
-    uint8_t buf[DOWNLINK_CHUNK_BYTES];
-    for (int i = 0; i < 4; ++i) {
-      size_t to_read = std::min(sizeof(buf), this->downlink_ring_->available());
-      to_read &= ~static_cast<size_t>(1);  // keep 16-bit sample alignment
-      if (to_read == 0) {
-        break;
+  while (true) {
+    if (this->flush_requested_.exchange(false, std::memory_order_acq_rel)) {
+      pending_len = 0;
+      pending_offset = 0;
+      prebuffering = true;
+      playback_active = false;
+      playback_done_sent = true;
+      {
+        std::lock_guard<std::mutex> lock(this->downlink_mutex_);
+        if (this->downlink_ring_ != nullptr) {
+          this->downlink_ring_->reset();
+        }
+        this->downlink_odd_valid_ = false;
+        this->downlink_first_rx_ms_ = 0;
       }
-      size_t read_len = this->downlink_ring_->read(buf, to_read, 0);
-      if (read_len == 0) {
-        break;
-      }
-      size_t written = this->speaker_->play(buf, read_len, pdMS_TO_TICKS(20));
-      if (written < read_len) {
-        // Speaker ring buffer full; try again next loop tick
-        break;
-      }
-    }
-    return;
-  }
-
-  // Detect clean end-of-playback so bridge starts the post-playback silence timer.
-  // After 500 ms with no new downlink audio chunks (or once the speaker buffer drains after
-  // PLAYBACK_DONE_SETTLE_MS), stop the resampler speaker and emit playback_done reliably even
-  // when mixing_speaker has timeout: never.
-  if (this->playback_active_ && !this->playback_done_sent_) {
-    const uint32_t quiet_ms = millis() - this->last_downlink_ms_.load(std::memory_order_relaxed);
-    if (quiet_ms >= 550 || (quiet_ms >= PLAYBACK_DONE_SETTLE_MS && !this->speaker_->has_buffered_data())) {
-      if (!this->speaker_->is_stopped()) {
+      if (this->speaker_ != nullptr && !this->speaker_->is_stopped()) {
         this->speaker_->stop();
       }
-      this->playback_active_ = false;
-      this->playback_done_sent_ = true;
-      if (this->ws_connected_.load(std::memory_order_relaxed) &&
-          this->call_active_.load(std::memory_order_relaxed)) {
-        this->send_json_("{\"type\":\"playback_done\"}");
+    }
+
+    if (this->downlink_ring_ == nullptr || this->speaker_ == nullptr) {
+      if (this->rx_audio_sem_ != nullptr) {
+        xSemaphoreTake(this->rx_audio_sem_, pdMS_TO_TICKS(20));
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(10));
       }
+      continue;
+    }
+
+    // Stage next chunk from downlink_ring_ only once the previous staged chunk is fully accepted.
+    // Never discard unwritten PCM bytes when the downstream speaker ring buffer is transiently full.
+    if (pending_offset >= pending_len) {
+      pending_len = 0;
+      pending_offset = 0;
+
+      size_t avail = 0;
+      {
+        std::lock_guard<std::mutex> lock(this->downlink_mutex_);
+        avail = this->downlink_ring_->available();
+        if (avail >= 2) {
+          const uint32_t now = millis();
+          const bool ready =
+              !prebuffering ||
+              avail >= DOWNLINK_PREBUFFER_BYTES ||
+              (this->downlink_first_rx_ms_ != 0 &&
+               (now - this->downlink_first_rx_ms_) >= DOWNLINK_PREBUFFER_MAX_WAIT_MS);
+          if (ready) {
+            prebuffering = false;
+            size_t to_read =
+                std::min(sizeof(this->downlink_pending_buf_), avail) & ~static_cast<size_t>(1);
+            if (to_read >= 2) {
+              pending_len = this->downlink_ring_->read(this->downlink_pending_buf_, to_read, 0);
+              pending_len &= ~static_cast<size_t>(1);
+            }
+          }
+        }
+      }
+
+      if (pending_len == 0) {
+        if (avail >= 2 && prebuffering) {
+          // Wait briefly for the remaining jitter pre-buffer frames to arrive.
+          if (this->rx_audio_sem_ != nullptr) {
+            xSemaphoreTake(this->rx_audio_sem_, pdMS_TO_TICKS(10));
+          } else {
+            vTaskDelay(pdMS_TO_TICKS(5));
+          }
+          continue;
+        }
+
+        // Detect clean end-of-playback once ring buffer is empty and DAC has played out.
+        if (playback_active && !playback_done_sent) {
+          const uint32_t quiet_ms =
+              millis() - this->last_downlink_ms_.load(std::memory_order_relaxed);
+          const bool played_out = this->speaker_->is_played_out();
+          if (quiet_ms >= PLAYBACK_DONE_FAILSAFE_MS ||
+              (quiet_ms >= PLAYBACK_DONE_SETTLE_MS && played_out)) {
+            playback_active = false;
+            playback_done_sent = true;
+            prebuffering = true;
+            {
+              std::lock_guard<std::mutex> lock(this->downlink_mutex_);
+              this->downlink_first_rx_ms_ = 0;
+            }
+            if (this->call_active_.load(std::memory_order_relaxed)) {
+              // Keep the mixer input warm during an active call so the next sentence starts
+              // with zero startup latency and zero stop/start clicks.
+              if (this->ws_connected_.load(std::memory_order_relaxed)) {
+                this->send_json_("{\"type\":\"playback_done\"}");
+              }
+            } else if (!this->speaker_->is_stopped()) {
+              // Call ended gracefully (e.g. farewell finished); release mixer/I2S cleanly.
+              this->speaker_->stop();
+            }
+          }
+        } else if (!this->call_active_.load(std::memory_order_relaxed) &&
+                   !this->speaker_->is_stopped() &&
+                   this->speaker_->is_played_out()) {
+          // Release warm mixer input once call becomes idle.
+          this->speaker_->stop();
+        }
+
+        if (this->rx_audio_sem_ != nullptr) {
+          xSemaphoreTake(this->rx_audio_sem_, pdMS_TO_TICKS(20));
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        continue;
+      }
+    }
+
+    // Ensure the speaker is running before writing staged bytes; never drop while starting/stopping.
+    if (!this->speaker_->is_running()) {
+      if (this->speaker_->is_stopped()) {
+        this->speaker_->set_audio_stream_info(audio::AudioStreamInfo(16, 1, DOWNLINK_SAMPLE_RATE));
+        this->speaker_->start();
+      }
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
+
+    size_t remaining = pending_len - pending_offset;
+    size_t written = this->speaker_->play(
+        this->downlink_pending_buf_ + pending_offset, remaining, pdMS_TO_TICKS(20));
+    if (written > 0) {
+      pending_offset += written;
+      playback_active = true;
+      playback_done_sent = false;
+    } else {
+      // Downstream speaker ring buffer full; retry the exact same staged bytes shortly.
+      vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
 }
