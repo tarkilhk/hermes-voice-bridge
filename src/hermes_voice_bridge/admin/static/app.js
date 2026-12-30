@@ -167,6 +167,9 @@
     devices: [],
     discoveredDevices: [],
     wakeWords: [],
+    gptLiveVoices: [],
+    activeGptLiveVoice: null,
+    gptLiveVoiceDirty: false,
     speakerRecognition: {
       settings: { enabled: false, threshold: 0.6, min_speech_s: 0.8, guest_isolation: false },
       model_name: "",
@@ -248,6 +251,11 @@
     hermesPersonaCheckbox: document.getElementById("hermes-persona-checkbox"),
     hermesSettingsFeedback: document.getElementById("hermes-settings-feedback"),
     hermesSettingsSaveBtn: document.getElementById("hermes-settings-save-btn"),
+    hermesVoiceForm: document.getElementById("hermes-voice-form"),
+    hermesVoiceSelect: document.getElementById("hermes-voice-select"),
+    hermesVoiceActive: document.getElementById("hermes-voice-active"),
+    hermesVoiceFeedback: document.getElementById("hermes-voice-feedback"),
+    hermesVoiceSaveBtn: document.getElementById("hermes-voice-save-btn"),
 
     drawerCloudAperture: document.getElementById("drawer-cloud-aperture"),
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
@@ -865,6 +873,15 @@
       }
       if (summary) summary.textContent = svc.summary || (svc.ok ? "Healthy" : "Unavailable");
     }
+
+    const gptSvc = report.services.gpt_live;
+    if (gptSvc) {
+      if (gptSvc.ok) {
+        renderGptLiveVoices(null, typeof gptSvc.voice === "string" ? gptSvc.voice : "");
+      } else if (els.hermesVoiceActive) {
+        els.hermesVoiceActive.textContent = "Unavailable";
+      }
+    }
   }
 
   function syncPresetHighlights() {
@@ -1040,6 +1057,66 @@
       els.hermesTokenStatus.textContent = hermes.hermes_session_token_configured
         ? "Token saved"
         : "Not set";
+    }
+  }
+
+  const FALLBACK_GPT_LIVE_VOICES = [
+    { id: "", label: "Default (ChatGPT automatic)", description: "Use ChatGPT's default voice" },
+    { id: "arbor", label: "Arbor", description: "Easygoing, versatile · British-leaning male" },
+    { id: "vale", label: "Vale", description: "Bright, inquisitive · British-leaning female" },
+    { id: "cove", label: "Cove", description: "Composed, direct · male" },
+    { id: "spruce", label: "Spruce", description: "Calm, affirming · male" },
+    { id: "ember", label: "Ember", description: "Confident, optimistic · male" },
+    { id: "breeze", label: "Breeze", description: "Animated, earnest · female" },
+    { id: "juniper", label: "Juniper", description: "Open, upbeat · female" },
+    { id: "maple", label: "Maple", description: "Cheerful, candid · female" },
+    { id: "sol", label: "Sol", description: "Savvy, relaxed · female" },
+  ];
+
+  function gptLiveVoiceLabelFor(voiceId) {
+    const catalog = state.gptLiveVoices.length ? state.gptLiveVoices : FALLBACK_GPT_LIVE_VOICES;
+    const found = catalog.find((v) => v.id === voiceId);
+    return found ? found.label : voiceId || "Default";
+  }
+
+  function renderGptLiveVoices(voices, activeVoice = undefined, force = false) {
+    if (Array.isArray(voices) && voices.length) {
+      state.gptLiveVoices = voices;
+    }
+    if (activeVoice !== undefined) {
+      state.activeGptLiveVoice = activeVoice;
+    }
+    const catalog = state.gptLiveVoices.length ? state.gptLiveVoices : FALLBACK_GPT_LIVE_VOICES;
+
+    if (els.hermesVoiceSelect) {
+      const previousVal = els.hermesVoiceSelect.value;
+      const needsRebuild =
+        els.hermesVoiceSelect.options.length !== catalog.length ||
+        catalog.some((v, idx) => els.hermesVoiceSelect.options[idx]?.value !== v.id);
+      if (needsRebuild) {
+        els.hermesVoiceSelect.innerHTML = "";
+        for (const v of catalog) {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = v.description ? `${v.label} — ${v.description}` : v.label;
+          els.hermesVoiceSelect.appendChild(opt);
+        }
+      }
+
+      if ((force || !state.gptLiveVoiceDirty) && typeof state.activeGptLiveVoice === "string") {
+        const target = catalog.some((v) => v.id === state.activeGptLiveVoice)
+          ? state.activeGptLiveVoice
+          : "";
+        els.hermesVoiceSelect.value = target;
+      } else if (needsRebuild && catalog.some((v) => v.id === previousVal)) {
+        els.hermesVoiceSelect.value = previousVal;
+      }
+    }
+
+    if (els.hermesVoiceActive && typeof state.activeGptLiveVoice === "string") {
+      els.hermesVoiceActive.textContent = state.activeGptLiveVoice
+        ? `Active: ${state.activeGptLiveVoice}`
+        : "Active: default";
     }
   }
 
@@ -1278,6 +1355,7 @@
       applyDevicesPayload(res.body.devices, res.body.discovered_devices);
       renderTimeouts(res.body.timeouts);
       if (res.body.hermes) renderHermesSettings(res.body.hermes);
+      renderGptLiveVoices(res.body.gpt_live_voices || null);
       if (res.body.wake_words) renderWakeWords(res.body.wake_words);
       if (res.body.speaker_recognition) renderSpeakerRecognition(res.body.speaker_recognition);
       if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
@@ -1403,6 +1481,8 @@
           renderTimeouts(msg.timeouts);
         } else if (msg.type === "hermes_settings_updated" && msg.hermes) {
           renderHermesSettings(msg.hermes);
+        } else if (msg.type === "gpt_live_voice_updated" && typeof msg.voice === "string") {
+          renderGptLiveVoices(null, msg.voice, false);
         } else if (msg.type === "wake_words_updated" && msg.wake_words) {
           renderWakeWords(msg.wake_words);
         } else if (msg.type === "speakers_updated" && msg.speaker_recognition) {
@@ -2149,6 +2229,7 @@
             els.toggleHermesTokenVis.setAttribute("aria-pressed", "false");
           }
           renderHermesSettings(res.body.hermes);
+          state.gptLiveVoiceDirty = false;
           if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
           showAlert(els.hermesSettingsFeedback, "Saved Hermes connection settings and tested connectivity.", "ok");
         } else if (res.status !== 401) {
@@ -2160,6 +2241,49 @@
         }
       } finally {
         els.hermesSettingsSaveBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.hermesVoiceSelect) {
+    els.hermesVoiceSelect.addEventListener("change", () => {
+      state.gptLiveVoiceDirty = true;
+    });
+  }
+
+  if (els.hermesVoiceForm) {
+    els.hermesVoiceForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideAlert(els.hermesVoiceFeedback);
+      const voiceVal = els.hermesVoiceSelect ? els.hermesVoiceSelect.value : "";
+
+      els.hermesVoiceSaveBtn.disabled = true;
+      els.hermesVoiceSaveBtn.textContent = "Saving voice…";
+      if (els.hermesVoiceSelect) els.hermesVoiceSelect.disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/settings/voice", {
+          method: "POST",
+          body: JSON.stringify({ voice: voiceVal }),
+        });
+        if (res.ok && res.body) {
+          state.gptLiveVoiceDirty = false;
+          renderGptLiveVoices(res.body.voices || null, res.body.voice, true);
+          if (res.body.diagnostics) renderDiagnostics(res.body.diagnostics);
+          const msg = res.body.voice
+            ? `Saved voice "${gptLiveVoiceLabelFor(res.body.voice)}" on Hermes profile. Applies to the next voice call.`
+            : "Reset to ChatGPT default voice on Hermes profile. Applies to the next voice call.";
+          showAlert(els.hermesVoiceFeedback, msg, "ok");
+        } else if (res.status !== 401) {
+          showAlert(
+            els.hermesVoiceFeedback,
+            (res.body && res.body.message) || "Failed to save voice on Hermes.",
+            "fault"
+          );
+        }
+      } finally {
+        els.hermesVoiceSaveBtn.disabled = false;
+        els.hermesVoiceSaveBtn.textContent = "Save voice";
+        if (els.hermesVoiceSelect) els.hermesVoiceSelect.disabled = false;
       }
     });
   }

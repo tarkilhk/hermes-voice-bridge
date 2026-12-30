@@ -5,6 +5,76 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+# ChatGPT subscription GPT-Live (gpt-live-1.1-codex) voice catalog accepted by Hermes.
+# API-only voices like "cedar" or "marin" are stripped by Hermes on subscription calls.
+CHATGPT_LIVE_VOICES: tuple[dict[str, str], ...] = (
+    {
+        "id": "",
+        "label": "Default (ChatGPT automatic)",
+        "description": "Use ChatGPT's default voice",
+    },
+    {
+        "id": "arbor",
+        "label": "Arbor",
+        "description": "Easygoing, versatile · British-leaning male",
+    },
+    {
+        "id": "vale",
+        "label": "Vale",
+        "description": "Bright, inquisitive · British-leaning female",
+    },
+    {
+        "id": "cove",
+        "label": "Cove",
+        "description": "Composed, direct · male",
+    },
+    {
+        "id": "spruce",
+        "label": "Spruce",
+        "description": "Calm, affirming · male",
+    },
+    {
+        "id": "ember",
+        "label": "Ember",
+        "description": "Confident, optimistic · male",
+    },
+    {
+        "id": "breeze",
+        "label": "Breeze",
+        "description": "Animated, earnest · female",
+    },
+    {
+        "id": "juniper",
+        "label": "Juniper",
+        "description": "Open, upbeat · female",
+    },
+    {
+        "id": "maple",
+        "label": "Maple",
+        "description": "Cheerful, candid · female",
+    },
+    {
+        "id": "sol",
+        "label": "Sol",
+        "description": "Savvy, relaxed · female",
+    },
+)
+
+CHATGPT_LIVE_VOICE_IDS: frozenset[str] = frozenset(
+    entry["id"] for entry in CHATGPT_LIVE_VOICES if entry["id"]
+)
+
+
+def normalize_chatgpt_live_voice(raw: str) -> str:
+    """Validate and normalize a ChatGPT subscription GPT-Live voice name (``""`` for default)."""
+    cleaned = raw.strip().lower()
+    if cleaned == "" or cleaned in CHATGPT_LIVE_VOICE_IDS:
+        return cleaned
+    allowed = ", ".join(sorted(CHATGPT_LIVE_VOICE_IDS))
+    raise ValueError(
+        f"Unsupported ChatGPT subscription voice {raw!r}. Choose one of: {allowed} (or blank for default)."
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class VoiceLiveEngineStatus:

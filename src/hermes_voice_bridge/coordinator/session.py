@@ -29,7 +29,11 @@ from hermes_voice_bridge.errors import (
     sanitize_sensitive_text,
 )
 from hermes_voice_bridge.hermes.client import HermesClient
-from hermes_voice_bridge.hermes.models import HermesEvent, HermesServerRequest
+from hermes_voice_bridge.hermes.models import (
+    HermesEvent,
+    HermesServerRequest,
+    normalize_chatgpt_live_voice,
+)
 from hermes_voice_bridge.voice.audio import (
     AUDIO_CHANNELS,
     AUDIO_SAMPLE_RATE,
@@ -776,6 +780,15 @@ class VoiceCoordinator:
             persist(hermes=sanitized)
         await self._device_registry.notify_event("hermes_settings_updated", {"hermes": sanitized})
         return sanitized
+
+    async def update_gpt_live_voice(self, voice: str) -> str:
+        """Update ``voice.gpt_live.voice`` on the connected Hermes profile."""
+        normalized = normalize_chatgpt_live_voice(voice)
+        await self._hermes.update_gpt_live_voice(normalized)
+        await self._device_registry.notify_event(
+            "gpt_live_voice_updated", {"voice": normalized}
+        )
+        return normalized
 
     def get_timeout_settings(self) -> dict[str, float]:
         """Return the two independent timeout settings (Live voice silence & Room inactivity)."""

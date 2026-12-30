@@ -86,6 +86,8 @@ class FakeHermesServer:
         # Recorded traffic for assertions.
         self.status_requests: list[dict[str, Any]] = []
         self.session_requests: list[RecordedSessionRequest] = []
+        self.config_updates: list[dict[str, Any]] = []
+        self.config_update_error: tuple[int, str] | None = None
         self.ws_capabilities: list[dict[str, Any]] = []
         self.ws_rpc_calls: list[tuple[str, dict[str, Any]]] = []
         self.submitted_prompts: list[dict[str, Any]] = []
@@ -103,6 +105,7 @@ class FakeHermesServer:
         self._app = web.Application()
         self._app.router.add_get("/api/audio/voice-live/status", self._handle_status)
         self._app.router.add_post("/api/audio/voice-live/session", self._handle_session)
+        self._app.router.add_put("/api/config", self._handle_config_put)
         self._app.router.add_get("/api/ws", self._handle_ws)
 
         self._runner: web.AppRunner | None = None
@@ -160,6 +163,30 @@ class FakeHermesServer:
             return web.json_response({"error": "unauthorized"}, status=401)
         self.status_requests.append({"profile": request.query.get("profile")})
         return web.json_response(self.voice_live_status)
+
+    async def _handle_config_put(self, request: web.Request) -> web.Response:
+        if not self._check_rest_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await request.json()
+        self.config_updates.append(
+            {
+                "profile": request.query.get("profile"),
+                "body": dict(body) if isinstance(body, dict) else body,
+            }
+        )
+        if self.config_update_error is not None:
+            status, detail = self.config_update_error
+            return web.json_response({"detail": detail}, status=status)
+        cfg = body.get("config") if isinstance(body, dict) else None
+        if isinstance(cfg, dict):
+            voice_cfg = cfg.get("voice")
+            if isinstance(voice_cfg, dict):
+                gpt_live_cfg = voice_cfg.get("gpt_live")
+                if isinstance(gpt_live_cfg, dict) and isinstance(gpt_live_cfg.get("voice"), str):
+                    engines = self.voice_live_status.setdefault("engines", {})
+                    gpt_live = engines.setdefault("gpt-live", {})
+                    gpt_live["voice"] = gpt_live_cfg["voice"]
+        return web.json_response({"ok": True})
 
     async def _handle_session(self, request: web.Request) -> web.Response:
         if not self._check_rest_auth(request):

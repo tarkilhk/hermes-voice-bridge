@@ -342,3 +342,42 @@ async def test_ws_hermes_1_0_8_wrapped_event_envelope_and_canonical_params() -> 
             assert detach_calls[-1]["session_id"] == sid
             assert detach_calls[-1]["subscription_id"] == created["subscription_id"]
 
+
+async def test_update_gpt_live_voice_and_validation() -> None:
+    secret_tok = "hermes-secret-voice-tok"
+    async with FakeHermesServer(token=secret_tok) as server:
+        cfg = BridgeConfig(
+            hermes_base_url=server.base_url,
+            hermes_session_token=secret_tok,
+            hermes_profile="butler-profile",
+        )
+        async with HermesClient(cfg) as client:
+            res = await client.update_gpt_live_voice("Arbor")
+            assert res == {"ok": True}
+            assert len(server.config_updates) == 1
+            assert server.config_updates[0] == {
+                "profile": "butler-profile",
+                "body": {
+                    "profile": "butler-profile",
+                    "config": {"voice": {"gpt_live": {"voice": "arbor"}}},
+                },
+            }
+            status = await client.get_voice_live_status()
+            assert status.engines["gpt-live"].voice == "arbor"
+
+            # Blank resets to ChatGPT default.
+            await client.update_gpt_live_voice("")
+            assert server.config_updates[-1]["body"]["config"]["voice"]["gpt_live"]["voice"] == ""
+
+            # API-only voice rejected locally before hitting Hermes.
+            with pytest.raises(ValueError, match="Unsupported ChatGPT subscription voice"):
+                await client.update_gpt_live_voice("cedar")
+            assert len(server.config_updates) == 2
+
+            # Upstream error sanitizes token and preserves status code.
+            server.config_update_error = (409, f"config locked for {secret_tok}")
+            with pytest.raises(HermesRpcError) as exc_info:
+                await client.update_gpt_live_voice("vale")
+            assert exc_info.value.code == 409
+            assert secret_tok not in str(exc_info.value)
+

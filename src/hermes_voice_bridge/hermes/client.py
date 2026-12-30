@@ -19,6 +19,7 @@ from hermes_voice_bridge.hermes.models import (
     HermesServerRequest,
     VoiceLiveSessionResponse,
     VoiceLiveStatus,
+    normalize_chatgpt_live_voice,
 )
 
 EventCallback = Callable[[HermesEvent], Awaitable[None] | None]
@@ -151,6 +152,34 @@ class HermesClient:
             safe_detail = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
             raise HermesRpcError(f"Failed to create voice-live session: {safe_detail}") from None
         return VoiceLiveSessionResponse.from_dict(data)
+
+    async def update_gpt_live_voice(self, voice: str) -> dict[str, Any]:
+        """Update ``voice.gpt_live.voice`` on the connected Hermes profile via ``PUT /api/config``."""
+        normalized = normalize_chatgpt_live_voice(voice)
+        session = self._ensure_http()
+        url = f"{self._config.hermes_base_url}/api/config"
+        payload: dict[str, Any] = {
+            "config": {
+                "voice": {
+                    "gpt_live": {
+                        "voice": normalized,
+                    }
+                }
+            }
+        }
+        if self._config.hermes_profile:
+            payload["profile"] = self._config.hermes_profile
+        try:
+            async with session.put(
+                url,
+                headers=self._rest_headers(),
+                params=self._profile_params(),
+                json=payload,
+            ) as resp:
+                return await self._parse_json_response(resp, endpoint="config")
+        except aiohttp.ClientError as exc:
+            safe_detail = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            raise HermesRpcError(f"Failed to update Hermes voice config: {safe_detail}") from None
 
     async def _parse_json_response(
         self,

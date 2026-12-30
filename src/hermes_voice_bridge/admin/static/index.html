@@ -389,6 +389,28 @@
                 <button type="submit" id="hermes-settings-save-btn" class="btn btn-primary">Save &amp; test connection</button>
               </div>
             </form>
+
+            <hr class="hairline" />
+
+            <form id="hermes-voice-form" class="stack-md">
+              <div class="options-grid-2">
+                <div class="field-group">
+                  <div class="label-with-unit">
+                    <label for="hermes-voice-select" class="field-label">GPT-Live voice</label>
+                    <span id="hermes-voice-active" class="mono unit-hint">Not checked</span>
+                  </div>
+                  <select id="hermes-voice-select" class="text-input"></select>
+                  <p class="detail-text hint-copy">
+                    Updates <span class="mono">voice.gpt_live.voice</span> on the connected Hermes profile. Applies to all speakers on this profile on the next voice call.
+                  </p>
+                </div>
+              </div>
+
+              <p id="hermes-voice-feedback" class="inline-alert hidden" role="status" aria-live="polite"></p>
+              <div class="action-row">
+                <button type="submit" id="hermes-voice-save-btn" class="btn btn-primary">Save voice</button>
+              </div>
+            </form>
           </div>
 
           <!-- Band 3: Independent Timeouts -->

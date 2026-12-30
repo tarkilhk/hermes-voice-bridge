@@ -1233,3 +1233,137 @@ async def test_concurrent_diagnostics_and_non_finite_timeout_rejection() -> None
                 ) as resp:
                     assert resp.status == 400
 
+
+async def test_admin_gpt_live_voice_picker_end_to_end() -> None:
+    hermes_secret = "hermes-super-secret-voice-987"
+    async with FakeHermesServer(token=hermes_secret) as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token=hermes_secret,
+            hermes_profile="home",
+            admin_token="admin-tok",
+        )
+        async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
+            headers = {"Authorization": "Bearer admin-tok"}
+            async with aiohttp.ClientSession() as http:
+                # Admin HTML exposes the GPT-Live voice form.
+                async with http.get(f"{bridge.base_url}/admin") as resp:
+                    assert resp.status == 200
+                    page_html = await resp.text()
+                    assert 'id="hermes-voice-form"' in page_html
+                    assert 'id="hermes-voice-select"' in page_html
+                    assert 'id="hermes-voice-save-btn"' in page_html
+
+                # Unauthenticated voice endpoints are rejected.
+                async with http.get(f"{bridge.base_url}/api/admin/settings/voice") as resp:
+                    assert resp.status == 401
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    json={"voice": "arbor"},
+                ) as resp:
+                    assert resp.status == 401
+
+                # Overview surfaces voice catalog and active voice from Hermes.
+                async with http.get(
+                    f"{bridge.base_url}/api/admin/overview", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    overview = await resp.json()
+                    voice_ids = [v["id"] for v in overview["gpt_live_voices"]]
+                    assert "" in voice_ids
+                    assert "arbor" in voice_ids
+                    assert "vale" in voice_ids
+                    assert "cedar" not in voice_ids
+                    assert overview["diagnostics"]["services"]["gpt_live"]["voice"] == "sol"
+
+                # Connect an admin WebSocket to confirm live broadcast on voice change.
+                async with http.ws_connect(
+                    f"{bridge.base_url.replace('http://', 'ws://')}/ws/admin",
+                    headers=headers,
+                ) as admin_ws:
+                    snapshot = await admin_ws.receive_json(timeout=5.0)
+                    assert snapshot["type"] == "snapshot"
+
+                    # Save "arbor" via admin API -> Hermes PUT /api/config -> diagnostics updated.
+                    async with http.post(
+                        f"{bridge.base_url}/api/admin/settings/voice",
+                        headers=headers,
+                        json={"voice": "arbor"},
+                    ) as resp:
+                        assert resp.status == 200
+                        data = await resp.json()
+                        assert data["ok"] is True
+                        assert data["voice"] == "arbor"
+                        assert data["diagnostics"]["services"]["gpt_live"]["voice"] == "arbor"
+                        assert "arbor" in data["diagnostics"]["services"]["gpt_live"]["summary"]
+
+                    ws_event = await admin_ws.receive_json(timeout=5.0)
+                    assert ws_event == {"type": "gpt_live_voice_updated", "voice": "arbor"}
+
+                assert hermes_srv.config_updates[-1] == {
+                    "profile": "home",
+                    "body": {
+                        "profile": "home",
+                        "config": {"voice": {"gpt_live": {"voice": "arbor"}}},
+                    },
+                }
+
+                # GET /api/admin/settings/voice reflects the updated voice.
+                async with http.get(
+                    f"{bridge.base_url}/api/admin/settings/voice", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["voice"] == "arbor"
+
+                # Reset to default (empty string).
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    headers=headers,
+                    json={"voice": ""},
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["voice"] == ""
+                    assert body["diagnostics"]["services"]["gpt_live"]["voice"] == ""
+
+                # Reject unsupported API-only voice and non-string payload.
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    headers=headers,
+                    json={"voice": "cedar"},
+                ) as resp:
+                    assert resp.status == 400
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    headers=headers,
+                    json={"voice": 123},
+                ) as resp:
+                    assert resp.status == 400
+
+                # Locked Hermes config returns 409 without leaking secrets.
+                hermes_srv.config_update_error = (409, f"managed config locked ({hermes_secret})")
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    headers=headers,
+                    json={"voice": "vale"},
+                ) as resp:
+                    assert resp.status == 409
+                    raw = await resp.text()
+                    assert hermes_secret not in raw
+                    body = json.loads(raw)
+                    assert body["error"] == "hermes_config_locked"
+
+                # Generic Hermes failure returns 502 without leaking secrets.
+                hermes_srv.config_update_error = (500, f"internal error {hermes_secret}")
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    headers=headers,
+                    json={"voice": "vale"},
+                ) as resp:
+                    assert resp.status == 502
+                    raw = await resp.text()
+                    assert hermes_secret not in raw
+                    body = json.loads(raw)
+                    assert body["error"] == "hermes_config_error"
+

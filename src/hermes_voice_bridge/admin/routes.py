@@ -19,6 +19,8 @@ from aiohttp import WSMsgType, web
 from hermes_voice_bridge.admin.auth import ADMIN_COOKIE_NAME, AdminAuthManager
 from hermes_voice_bridge.admin.diagnostics import AdminDiagnosticsService
 from hermes_voice_bridge.coordinator.session import VoiceCoordinator
+from hermes_voice_bridge.errors import HermesRpcError
+from hermes_voice_bridge.hermes.models import CHATGPT_LIVE_VOICES
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,7 @@ def mount_admin_routes(
                 "discovered_devices": registry.list_devices(paired=False),
                 "timeouts": coordinator.get_timeout_settings(),
                 "hermes": coordinator.get_hermes_settings(),
+                "gpt_live_voices": [dict(v) for v in CHATGPT_LIVE_VOICES],
                 "wake_words": registry.wake_word_library.list_models(),
                 "speaker_recognition": coordinator.speaker_matcher.get_public_snapshot(),
                 "diagnostics": diag_payload,
@@ -681,6 +684,49 @@ def mount_admin_routes(
             {"ok": True, "hermes": updated, "diagnostics": diag_payload}
         )
 
+    async def handle_get_gpt_live_voice(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request)
+        gpt_live_diag = await diag_svc.check_gpt_live()
+        return web.json_response(
+            {
+                "ok": True,
+                "voice": gpt_live_diag.get("voice") or "",
+                "voices": [dict(v) for v in CHATGPT_LIVE_VOICES],
+                "gpt_live": gpt_live_diag,
+            }
+        )
+
+    async def handle_update_gpt_live_voice(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        payload = await _read_json_object(request)
+        voice_val = payload.get("voice")
+        if not isinstance(voice_val, str):
+            return _json_error(
+                400,
+                "invalid_voice",
+                "voice must be a string (one of the ChatGPT subscription voices, or blank for default).",
+            )
+        try:
+            saved_voice = await coordinator.update_gpt_live_voice(voice_val)
+        except ValueError as exc:
+            return _json_error(400, "invalid_voice", str(exc))
+        except HermesRpcError as exc:
+            detail = diag_svc._sanitize(str(exc)) or "Failed to update voice in Hermes."
+            status_code = 409 if exc.code == 409 else 502
+            error_code = "hermes_config_locked" if exc.code == 409 else "hermes_config_error"
+            return _json_error(status_code, error_code, detail)
+
+        run_diag = request.query.get("diagnostics", "1").lower() not in ("0", "false", "no")
+        diag_payload = await diag_svc.run_all() if run_diag else None
+        return web.json_response(
+            {
+                "ok": True,
+                "voice": saved_voice,
+                "voices": [dict(v) for v in CHATGPT_LIVE_VOICES],
+                "diagnostics": diag_payload,
+            }
+        )
+
     async def handle_get_timeouts(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request)
         return web.json_response({"ok": True, "timeouts": coordinator.get_timeout_settings()})
@@ -862,6 +908,9 @@ def mount_admin_routes(
     app.router.add_get("/api/admin/settings/hermes", handle_get_hermes_settings)
     app.router.add_patch("/api/admin/settings/hermes", handle_update_hermes_settings)
     app.router.add_post("/api/admin/settings/hermes", handle_update_hermes_settings)
+    app.router.add_get("/api/admin/settings/voice", handle_get_gpt_live_voice)
+    app.router.add_patch("/api/admin/settings/voice", handle_update_gpt_live_voice)
+    app.router.add_post("/api/admin/settings/voice", handle_update_gpt_live_voice)
     app.router.add_get("/api/admin/settings/timeouts", handle_get_timeouts)
     app.router.add_patch("/api/admin/settings/timeouts", handle_update_timeouts)
     app.router.add_post("/api/admin/settings/timeouts", handle_update_timeouts)

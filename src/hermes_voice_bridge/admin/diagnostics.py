@@ -146,15 +146,22 @@ class AdminDiagnosticsService:
                 if engine_status is not None and engine_status.model
                 else None
             )
+            voice = (
+                self._sanitize(engine_status.voice)
+                if engine_status is not None and engine_status.voice
+                else ""
+            )
+            voice_suffix = f" · Voice: {voice}" if voice else ""
             return {
                 "service": "gpt_live",
                 "name": "GPT-Live Voice",
                 "ok": True,
                 "status": "ok",
-                "summary": f"Ready via {source or 'ChatGPT subscription'}.",
+                "summary": f"Ready via {source or 'ChatGPT subscription'}{voice_suffix}.",
                 "auth_mode": auth_mode,
                 "source": source,
                 "model": model,
+                "voice": voice,
                 "latency_ms": latency_ms,
             }
         except SubscriptionAuthError as exc:
