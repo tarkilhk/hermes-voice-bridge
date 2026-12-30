@@ -340,6 +340,27 @@ def mount_admin_routes(
             }
         )
 
+    async def handle_hangup_device(request: web.Request) -> web.Response:
+        auth_mgr.require_auth(request, check_origin=True)
+        device_id = request.match_info["device_id"].strip()
+        record = registry.get_device(device_id)
+        if record is None:
+            return _json_error(404, "device_not_found", f"Device {device_id!r} was not found.")
+        if record.room_id:
+            await coordinator.hangup(record.room_id, reason="admin_hangup", sink=record.sink)
+        elif coordinator.active_room_id is not None:
+            active_call = coordinator._active_call
+            if active_call is not None and active_call.device_id == device_id:
+                await coordinator.hangup(active_call.room_id, reason="admin_hangup")
+        return web.json_response(
+            {
+                "ok": True,
+                "device": record.to_public_dict(
+                    now=registry._clock(), stale_after_s=registry.stale_after_s
+                ),
+            }
+        )
+
     async def handle_set_wake_word(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request, check_origin=True)
         device_id = request.match_info["device_id"].strip()
@@ -923,6 +944,7 @@ def mount_admin_routes(
         "/api/admin/devices/{device_id}/wake-sensitivity", handle_wake_sensitivity
     )
     app.router.add_post("/api/admin/devices/{device_id}/identify", handle_identify_device)
+    app.router.add_post("/api/admin/devices/{device_id}/hangup", handle_hangup_device)
     app.router.add_post("/api/admin/devices/{device_id}/wake-word", handle_set_wake_word)
     app.router.add_post(
         "/api/admin/devices/{device_id}/wake-test/start", handle_wake_test_start

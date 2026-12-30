@@ -118,7 +118,7 @@ hermes_voice_bridge:
               else:
                 - if:
                     condition:
-                      lambda: return wake_word == "stop";
+                      lambda: return wake_word == "stop" || wake_word == "Stop";
                     then:
                       - lambda: |-
                           id(hermes_bridge).trigger_hangup();
@@ -214,6 +214,8 @@ micro_wake_word:
   models:
     - model: https://raw.githubusercontent.com/TaterTotterson/microWakeWords/main/microWakeWordsV3/hey_alfred.json
       id: hey_alfred
+      probability_cutoff: 0.78
+      sliding_window_size: 4
     - model: https://raw.githubusercontent.com/majorminorlabs/hermes-voice/main/wakeword/model/hey_hermes.json
       id: hey_hermes
 

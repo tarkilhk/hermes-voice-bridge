@@ -1679,19 +1679,38 @@ class VoiceCoordinator:
     async def _run_downlink_audio_loop(self, call: _ActiveCall) -> None:
         """Forward active downlink PCM16 speech to the room sink while gating idle WebRTC silence.
 
-        Real GPT-Live WebRTC tracks emit continuous 20 ms all-zero PCM16 frames even while silent.
-        Gating sustained silence (after a short hangover) prevents wasted WebSocket traffic and
-        ensures room clients accurately detect playback completion (``playback_done``).
+        Real GPT-Live WebRTC tracks emit continuous 20 ms low-level/all-zero PCM16 frames even
+        while silent. Gating sustained silence (after a short hangover) prevents wasted WebSocket
+        traffic, lets room clients detect playback completion, and synthesizes a fallback
+        ``playback_done`` after sustained downlink silence so hardware calls never fail to start
+        the post-playback silence hangup timer.
         """
         voice_conn = call.voice_conn
         if voice_conn is None:
             return
-        silence_peak_threshold = 32  # ~ -60 dBFS; real WebRTC idle frames have peak == 0
+        silence_peak_threshold = 128  # ~ -48 dBFS; gates WebRTC Opus comfort noise & zero frames
         hangover_frames = 10  # 200 ms at 20 ms/frame so soft tails are never clipped
+        fallback_playback_done_s = 2.0
         remaining_hangover = 0
+        had_active_audio = False
+        silent_since: float | None = None
+        loop = asyncio.get_running_loop()
         try:
             while not call.closed and voice_conn.is_connected:
-                pcm = await voice_conn.next_output_audio()
+                try:
+                    pcm = await voice_conn.next_output_audio(timeout_s=0.5)
+                except TimeoutError:
+                    if (
+                        had_active_audio
+                        and silent_since is not None
+                        and call.state == "speaking"
+                        and (loop.time() - silent_since) >= fallback_playback_done_s
+                    ):
+                        had_active_audio = False
+                        silent_since = None
+                        await self.handle_playback_done(call.room_id, sink=call.sink)
+                    continue
+
                 if not pcm or call.closed:
                     continue
                 if call.sink.is_closed:
@@ -1705,9 +1724,23 @@ class VoiceCoordinator:
 
                 if peak > silence_peak_threshold:
                     remaining_hangover = hangover_frames
+                    had_active_audio = True
+                    silent_since = None
                 elif remaining_hangover > 0:
                     remaining_hangover -= 1
+                    if remaining_hangover == 0:
+                        silent_since = loop.time()
                 else:
+                    if had_active_audio:
+                        if silent_since is None:
+                            silent_since = loop.time()
+                        elif (
+                            call.state == "speaking"
+                            and (loop.time() - silent_since) >= fallback_playback_done_s
+                        ):
+                            had_active_audio = False
+                            silent_since = None
+                            await self.handle_playback_done(call.room_id, sink=call.sink)
                     continue
 
                 await call.sink.send_audio(pcm)
@@ -2369,6 +2402,11 @@ class VoiceCoordinator:
                                 return
                             call.assistant_streaming_started = True
                         break
+                    elif ev.method in ("error", "turn.error", "prompt.error", "session.error"):
+                        err_msg = str(
+                            ev.params.get("message") or ev.params.get("error") or "Hermes turn failed"
+                        )
+                        raise HermesRpcError(err_msg)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -2392,6 +2430,11 @@ class VoiceCoordinator:
                     await self._policy.on_delegation_completed(
                         ctrl, settled.delegation_id, final_reply
                     )
+                    # If Hermes completed without producing any spoken reply (or errored out),
+                    # never leave the speaker stuck in "thinking" with no silence timer.
+                    if call.state == "thinking" and not call.assistant_streaming_started:
+                        await self._set_state(call, "listening")
+                        await self._policy.on_playback_done(ctrl)
 
     async def _steer_active_delegation(self, call: _ActiveCall, aside: SettledAside) -> None:
         if call.session_handle is None or call.closed:

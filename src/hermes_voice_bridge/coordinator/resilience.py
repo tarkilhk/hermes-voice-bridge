@@ -55,6 +55,39 @@ _DENY_APPROVAL_CHOICES: frozenset[str] = frozenset({"deny", "reject", "no", "can
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
+_EXPLICIT_HANGUP_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|alright|all right|well|thanks|thank you|please)\s+)*"
+    r"(?:(?:alfred|hermes)\s*[,!]?\s*)?"
+    r"(?:"
+    r"hang\s*up(?:\s+(?:now|please|the\s+call|the\s+phone))?"
+    r"|end\s+(?:the\s+|this\s+)?(?:call|conversation|session)"
+    r"|stop\s+(?:listening|talking|now)"
+    r"|disconnect(?:\s+now)?"
+    r"|go\s+(?:back\s+)?to\s+sleep"
+    r"|good\s*bye|bye(?:\s+bye)?|good\s*night"
+    r"|see\s+y(?:ou|a)(?:\s+later)?"
+    r"|that(?:'s|\s+is)\s+all(?:\s+for\s+now)?"
+    r"|we(?:'re|\s+are)\s+done(?:\s+here)?"
+    r"|i(?:'m|\s+am)\s+done(?:\s+talking)?"
+    r"|never\s*mind\s*,?\s*(?:bye|goodbye|hang\s*up|stop)"
+    r")"
+    r"(?:\s+(?:alfred|hermes|now|please|thanks|thank you|for\s+now))*"
+    r"[\s.!?,]*$",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_hangup_request(text: str) -> bool:
+    """Return True for unmistakable standalone voice hangup/farewell phrases.
+
+    Prevents GPT-Live from delegating "hang up" / "stop listening" / "goodbye"
+    to Hermes (which has no hangup tool and would otherwise tell the user to press a button).
+    """
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 80:
+        return False
+    return bool(_EXPLICIT_HANGUP_RE.fullmatch(cleaned))
+
 _FAREWELL_SYSTEM_PROMPT = (
     "You classify whether a user's spoken utterance is asking to end the current "
     "Live voice connection (saying goodbye, signing off, asking the voice to hang up or stop listening). "
@@ -405,6 +438,10 @@ class VoiceResiliencePolicy:
         for stale in stale_states:
             await self._cleanup_state(stale)
 
+        # Start an initial silence timer so an accidental wake with zero speech
+        # never leaves the microphone open to the cloud indefinitely.
+        self._start_silence_timer(ctrl, new_state)
+
     async def on_connection_closed(self, ctrl: CoordinatorControl, reason: str) -> None:
         cid = self._call_id_for(ctrl)
         if cid is not None:
@@ -589,6 +626,21 @@ class VoiceResiliencePolicy:
                 return True
             self._cancel_silence_timer(state)
             await self._handle_pending_request_reply(ctrl, state, text)
+            return True
+
+        # Intercept unmistakable hangup/farewell phrases even when GPT-Live emits a
+        # Delegation (so Hermes is NEVER asked to hang up and never tells the user
+        # to press a button).
+        if is_explicit_hangup_request(text):
+            self._cancel_silence_timer(state)
+            if is_aside:
+                # Hanging up during an active Delegation closes only the Live voice
+                # connection without cancelling Hermes's background work.
+                await ctrl.hangup("user_farewell")
+                return True
+            state.pending_farewell_hangup = True
+            ctrl.send_speakable("Goodbye.", delegation_id=delegation_id)
+            self._start_farewell_fallback_timer(ctrl, state)
             return True
 
         return False
@@ -873,7 +925,7 @@ class VoiceResiliencePolicy:
             return
         except (HermesRpcError, Exception) as exc:
             logger.debug("Farewell llm.oneshot failed: %s", exc)
-            return
+            result = {}
 
         if (
             state.closed
@@ -883,15 +935,17 @@ class VoiceResiliencePolicy:
         ):
             return
 
-        parsed = _parse_json_object(result)
-        if not parsed:
-            return
-
-        is_farewell = (
-            parsed.get("farewell") is True
-            or parsed.get("end_connection") is True
-            or parsed.get("hangup") is True
+        parsed = _parse_json_object(result) if isinstance(result, Mapping) else None
+        is_farewell = bool(
+            parsed
+            and (
+                parsed.get("farewell") is True
+                or parsed.get("end_connection") is True
+                or parsed.get("hangup") is True
+            )
         )
+        if not is_farewell and is_explicit_hangup_request(utterance):
+            is_farewell = True
         if not is_farewell:
             return
 

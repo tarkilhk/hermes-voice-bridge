@@ -266,6 +266,8 @@
     drawerCloudVal: document.getElementById("drawer-cloud-val"),
     drawerCloudSub: document.getElementById("drawer-cloud-sub"),
     drawerActivityVal: document.getElementById("drawer-activity-val"),
+    drawerHangupRow: document.getElementById("drawer-hangup-row"),
+    hangupDeviceBtn: document.getElementById("hangup-device-btn"),
     drawerOfflineNote: document.getElementById("drawer-offline-note"),
     drawerFeedback: document.getElementById("drawer-feedback"),
     assignRoomForm: document.getElementById("assign-room-form"),
@@ -717,6 +719,9 @@
     els.drawerCloudSub.classList.toggle("hidden", !cloud.subtext);
 
     const isOffline = dev.connected === false || dev.state === "offline";
+    const isActiveCall = ["listening", "thinking", "speaking"].includes(dev.state);
+    if (els.drawerHangupRow) els.drawerHangupRow.classList.toggle("hidden", !isActiveCall);
+    if (els.hangupDeviceBtn) els.hangupDeviceBtn.disabled = !isActiveCall;
     els.drawerOfflineNote.classList.toggle("hidden", !isOffline);
     els.playTestAudioBtn.disabled = isOffline;
     if (els.runWakeWizardBtn) els.runWakeWizardBtn.disabled = isOffline;
@@ -1686,6 +1691,34 @@
       );
     }
   });
+
+  if (els.hangupDeviceBtn) {
+    els.hangupDeviceBtn.addEventListener("click", async () => {
+      if (!state.selectedDeviceId || els.hangupDeviceBtn.disabled) return;
+      hideAlert(els.drawerFeedback);
+      els.hangupDeviceBtn.disabled = true;
+      try {
+        const res = await apiFetch(
+          `/api/admin/devices/${encodeURIComponent(state.selectedDeviceId)}/hangup`,
+          { method: "POST", body: JSON.stringify({}) }
+        );
+        if (res.ok) {
+          showAlert(els.drawerFeedback, "Ended active voice call on this speaker.", "ok");
+          await loadOverview();
+        } else if (res.status !== 401) {
+          showAlert(
+            els.drawerFeedback,
+            (res.body && res.body.message) || "Failed to hang up call.",
+            "fault"
+          );
+        }
+      } finally {
+        const dev = state.devices.find((d) => d.device_id === state.selectedDeviceId);
+        const active = dev && ["listening", "thinking", "speaking"].includes(dev.state);
+        els.hangupDeviceBtn.disabled = !active;
+      }
+    });
+  }
 
   els.playTestAudioBtn.addEventListener("click", async () => {
     if (!state.selectedDeviceId || els.playTestAudioBtn.disabled) return;

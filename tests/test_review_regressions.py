@@ -1020,3 +1020,92 @@ async def test_trailing_punctuation_input_token_never_triggers_barge_in_or_cance
                 assert ended["reason"] == "user_farewell"
 
 
+async def test_delegated_hangup_phrase_intercepted_without_hermes_and_ends_call() -> None:
+    """When GPT-Live erroneously delegates 'hang up' / 'stop listening' / 'goodbye' to Hermes,
+    the bridge MUST intercept it, never submit it to Hermes, say Goodbye, and end the call."""
+    from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
+
+    async with FakeHermesServer(token="hup-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="hup-tok",
+            silence_timeout_s=5.0,
+        )
+        policy = VoiceResiliencePolicy(
+            config=cfg,
+            farewell_settle_s=0.05,
+            farewell_fallback_hangup_s=0.25,
+        )
+        async with BridgeServer(
+            cfg,
+            host="127.0.0.1",
+            port=0,
+            resilience_policy=policy,
+            delegation_settle_s=0.04,
+        ) as bridge:
+            async with SimulatedRoomClient(bridge.base_url, "office") as client:
+                await client.wake()
+                await client.wait_for_state("listening")
+                peer = hermes_srv.last_peer
+                assert peer is not None
+
+                # GPT-Live emits a delegation.created for "Hey Alfred, hang up please."
+                peer.emit_transcript_and_delegation(
+                    ["Hey Alfred, hang up please."],
+                    delegation_id="del_hup",
+                )
+                ended = await client.wait_for_control("session_ended", timeout_s=3.0)
+                assert ended["reason"] == "user_farewell"
+                assert client.current_state == "idle"
+                # Hermes was NEVER asked to hang up!
+                assert hermes_srv.submitted_prompts == []
+
+
+async def test_initial_wake_without_speech_auto_hangs_up_on_silence() -> None:
+    """Waking a speaker with zero speech MUST still auto-hang up after silence_timeout_s."""
+    from hermes_voice_bridge.coordinator.resilience import VoiceResiliencePolicy
+
+    async with FakeHermesServer(token="init-sil-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="init-sil-tok",
+            silence_timeout_s=0.25,
+        )
+        policy = VoiceResiliencePolicy(config=cfg)
+        async with BridgeServer(cfg, host="127.0.0.1", port=0, resilience_policy=policy) as bridge:
+            async with SimulatedRoomClient(bridge.base_url, "office") as client:
+                await client.wake()
+                await client.wait_for_state("listening")
+                ended = await client.wait_for_control("session_ended", timeout_s=2.0)
+                assert ended["reason"] == "silence_timeout"
+                assert client.current_state == "idle"
+
+
+async def test_admin_hangup_endpoint_ends_active_call() -> None:
+    """POST /api/admin/devices/{device_id}/hangup immediately ends an active call."""
+    import aiohttp
+
+    async with FakeHermesServer(token="adm-hup-tok", auto_trigger_delegation=False) as hermes_srv:
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="adm-hup-tok",
+            admin_token="adm-secret",
+            silence_timeout_s=30.0,
+        )
+        async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
+            async with SimulatedRoomClient(bridge.base_url, "office", device_id="vpe-office") as client:
+                await client.wake()
+                await client.wait_for_state("listening")
+                async with aiohttp.ClientSession() as http:
+                    async with http.post(
+                        f"{bridge.base_url}/api/admin/devices/vpe-office/hangup",
+                        headers={"Authorization": "Bearer adm-secret"},
+                        json={},
+                    ) as resp:
+                        assert resp.status == 200
+                ended = await client.wait_for_control("session_ended", timeout_s=2.0)
+                assert ended["reason"] == "admin_hangup"
+                assert client.current_state == "idle"
+
+
+

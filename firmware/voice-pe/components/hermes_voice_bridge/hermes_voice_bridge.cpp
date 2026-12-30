@@ -84,7 +84,16 @@ void HermesVoiceBridge::setup() {
       }
       ESP_LOGI(TAG, "Local microWakeWord detected: %s (id=%s)", wake_word.c_str(), model_id.c_str());
 
-      if (this->wake_test_mode_ && model_id != "stop" && wake_word != "stop") {
+      bool is_stop_word = (model_id == "stop" || wake_word == "stop" || wake_word == "Stop");
+      if (is_stop_word) {
+        if (this->call_active_.load(std::memory_order_relaxed)) {
+          ESP_LOGI(TAG, "Local 'Stop' wake word -> hanging up active voice call");
+          this->trigger_hangup();
+        }
+        return;
+      }
+
+      if (this->wake_test_mode_) {
         this->wake_test_mode_ = false;
         auto payload = json::build_json([&](JsonObject root) {
           root["type"] = "wake_test_detected";
@@ -510,6 +519,11 @@ void HermesVoiceBridge::trigger_wake() {
     this->uplink_ring_->reset();
   }
   this->call_active_.store(true, std::memory_order_relaxed);
+  if (this->mww_ != nullptr) {
+    if (auto *stop_model = this->mww_->get_model_by_id("stop")) {
+      stop_model->enable();
+    }
+  }
   if (this->mic_source_ != nullptr && !this->mic_source_->is_running()) {
     this->mic_source_->start();
   }
@@ -560,6 +574,11 @@ void HermesVoiceBridge::report_wake_sensitivity(float sensitivity) {
 void HermesVoiceBridge::end_call_local_(bool reset_speaker) {
   this->call_active_.store(false, std::memory_order_relaxed);
   this->local_capture_mode_.store(false, std::memory_order_relaxed);
+  if (this->mww_ != nullptr) {
+    if (auto *stop_model = this->mww_->get_model_by_id("stop")) {
+      stop_model->disable();
+    }
+  }
   if (this->mic_source_ != nullptr && this->mic_source_->is_running()) {
     this->mic_source_->stop();
   }
@@ -646,10 +665,16 @@ void HermesVoiceBridge::pump_downlink_audio_() {
     return;
   }
 
-  // Detect clean end-of-playback so bridge starts the post-playback silence timer
+  // Detect clean end-of-playback so bridge starts the post-playback silence timer.
+  // After 500 ms with no new downlink audio chunks (or once the speaker buffer drains after
+  // PLAYBACK_DONE_SETTLE_MS), stop the resampler speaker and emit playback_done reliably even
+  // when mixing_speaker has timeout: never.
   if (this->playback_active_ && !this->playback_done_sent_) {
     const uint32_t quiet_ms = millis() - this->last_downlink_ms_.load(std::memory_order_relaxed);
-    if (quiet_ms >= PLAYBACK_DONE_SETTLE_MS && !this->speaker_->has_buffered_data()) {
+    if (quiet_ms >= 550 || (quiet_ms >= PLAYBACK_DONE_SETTLE_MS && !this->speaker_->has_buffered_data())) {
+      if (!this->speaker_->is_stopped()) {
+        this->speaker_->stop();
+      }
       this->playback_active_ = false;
       this->playback_done_sent_ = true;
       if (this->ws_connected_.load(std::memory_order_relaxed) &&
