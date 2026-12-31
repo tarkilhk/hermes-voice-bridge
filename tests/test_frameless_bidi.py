@@ -20,6 +20,7 @@ from hermes_voice_bridge.voice.frameless_bidi import (
     encode_input_audio_resume,
     encode_session_close,
     encode_speakable_append,
+    parse_wire_protocol,
     serialize_wire_event,
 )
 
@@ -162,3 +163,60 @@ def test_decode_malformed_frame_raises_protocol_violation() -> None:
         decode_wire_event("[1, 2, 3]")
     with pytest.raises(ProtocolViolationError):
         decode_wire_event('{"no_type": true}')
+
+
+def test_parse_wire_protocol() -> None:
+    assert parse_wire_protocol("frameless_bidi") == "frameless_bidi"
+    assert parse_wire_protocol("live") == "live"
+    assert parse_wire_protocol(None) == "live"
+    assert parse_wire_protocol("") == "live"
+    with pytest.raises(ProtocolViolationError):
+        parse_wire_protocol("realtime_api_v1")
+
+
+def test_encode_and_decode_openai_live_dialect() -> None:
+    speak_frames = encode_speakable_append("Good evening, sir.", delegation_id="del_1", protocol="live")
+    assert speak_frames == [
+        {
+            "type": "session.commentary.append",
+            "delegation_id": "del_1",
+            "content": "Good evening, sir.",
+        }
+    ]
+    think_frames = encode_commentary_append("Checking cellar...", delegation_id=None, protocol="live")
+    assert think_frames == [
+        {
+            "type": "session.thinking.append",
+            "delegation_id": None,
+            "content": "Checking cellar...",
+        }
+    ]
+    assert encode_input_audio_pause(protocol="live") == {"type": "session.input_audio.mute"}
+    assert encode_input_audio_resume(protocol="live") == {"type": "session.input_audio.unmute"}
+
+    inp = decode_wire_event(
+        '{"type":"session.input_transcript.delta","delta":"Where is the burgundy?","start_ms":10,"end_ms":420}'
+    )
+    assert isinstance(inp, InputTranscriptEvent)
+    assert inp.text == "Where is the burgundy?"
+    assert inp.start_ms == 10
+    assert inp.end_ms == 420
+
+    out = decode_wire_event(
+        '{"type":"session.output_transcript.delta","delta":"Second shelf.","start_ms":500,"end_ms":900}'
+    )
+    assert isinstance(out, OutputTranscriptEvent)
+    assert out.text == "Second shelf."
+
+    deleg = decode_wire_event(
+        '{"type":"session.delegation.created","delegation":{"id":"del_live_1","type":"delegation","target":"client"}}'
+    )
+    assert isinstance(deleg, DelegationCreatedEvent)
+    assert deleg.delegation_id == "del_live_1"
+
+    # OpenAI Live API may omit target/type on client delegation items.
+    deleg_minimal = decode_wire_event(
+        '{"type":"session.delegation.created","delegation":{"id":"del_live_2"}}'
+    )
+    assert isinstance(deleg_minimal, DelegationCreatedEvent)
+    assert deleg_minimal.delegation_id == "del_live_2"

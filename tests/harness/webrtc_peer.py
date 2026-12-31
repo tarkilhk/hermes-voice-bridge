@@ -25,10 +25,10 @@ from hermes_voice_bridge.voice.frameless_bidi import serialize_wire_event
 
 
 class LoopbackGptLivePeer:
-    """In-process WebRTC peer simulating the ChatGPT subscription GPT-Live endpoint.
+    """In-process WebRTC peer simulating a GPT-Live endpoint (``frameless_bidi`` or ``live``).
 
     Uses a real ``aiortc.RTCPeerConnection``, real RTP audio tracks, and the real
-    ``oai-events`` DataChannel speaking ``frameless_bidi``.
+    ``oai-events`` DataChannel speaking either ``frameless_bidi`` or OpenAI ``live``.
     """
 
     def __init__(
@@ -39,6 +39,7 @@ class LoopbackGptLivePeer:
         delegation_id: str | None = None,
         auto_trigger_delegation: bool = True,
         audio_trigger_peak: int = 500,
+        wire_protocol: str = "frameless_bidi",
     ) -> None:
         self.session_id = session_id or f"voice_sess_{uuid.uuid4().hex[:8]}"
         self.transcript_fragments = (
@@ -49,6 +50,7 @@ class LoopbackGptLivePeer:
         self.delegation_id = delegation_id or f"del_{uuid.uuid4().hex[:8]}"
         self.auto_trigger_delegation = auto_trigger_delegation
         self.audio_trigger_peak = audio_trigger_peak
+        self.wire_protocol = wire_protocol
 
         self._pc = RTCPeerConnection()
         self._outbound_track = QueuedPcmAudioTrack(max_buffered_frames=250)
@@ -121,31 +123,53 @@ class LoopbackGptLivePeer:
         *,
         delegation_id: str | None = None,
     ) -> None:
-        """Emit ``input_transcript.added`` fragments followed by client ``delegation.created``."""
+        """Emit transcript fragments followed by a client delegation trigger in ``wire_protocol``."""
         parts = fragments if fragments is not None else self.transcript_fragments
         start_ms = 100
         for idx, text in enumerate(parts):
             end_ms = start_ms + 300
-            self.send_wire_event(
-                {
-                    "type": "input_transcript.added",
-                    "item": {"id": f"in_{idx}", "text": text},
-                    "start_ms": start_ms,
-                    "end_ms": end_ms,
-                }
-            )
+            if self.wire_protocol == "live":
+                self.send_wire_event(
+                    {
+                        "type": "session.input_transcript.delta",
+                        "delta": text,
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                    }
+                )
+            else:
+                self.send_wire_event(
+                    {
+                        "type": "input_transcript.added",
+                        "item": {"id": f"in_{idx}", "text": text},
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                    }
+                )
             start_ms = end_ms + 20
 
-        self.send_wire_event(
-            {
-                "type": "delegation.created",
-                "item": {
-                    "id": delegation_id or self.delegation_id,
-                    "type": "delegation",
-                    "target": "client",
-                },
-            }
-        )
+        if self.wire_protocol == "live":
+            self.send_wire_event(
+                {
+                    "type": "session.delegation.created",
+                    "delegation": {
+                        "id": delegation_id or self.delegation_id,
+                        "type": "delegation",
+                        "target": "client",
+                    },
+                }
+            )
+        else:
+            self.send_wire_event(
+                {
+                    "type": "delegation.created",
+                    "item": {
+                        "id": delegation_id or self.delegation_id,
+                        "type": "delegation",
+                        "target": "client",
+                    },
+                }
+            )
 
     def push_output_audio_tone(self, *, duration_ms: int = 300, frequency_hz: float = 523.25) -> None:
         """Push synthetic 24 kHz mono PCM16 audio over the outbound WebRTC audio track."""
@@ -183,9 +207,21 @@ class LoopbackGptLivePeer:
                             "end_ms": 300,
                         }
                     )
-        elif event_type == "input_audio.pause":
+        elif event_type == "session.commentary.append":
+            spoken = event.get("content")
+            if isinstance(spoken, str) and spoken:
+                self.push_output_audio_tone(duration_ms=300)
+                self.send_wire_event(
+                    {
+                        "type": "session.output_transcript.delta",
+                        "delta": spoken,
+                        "start_ms": 0,
+                        "end_ms": 300,
+                    }
+                )
+        elif event_type in ("input_audio.pause", "session.input_audio.mute"):
             self.pause_count += 1
-        elif event_type == "input_audio.resume":
+        elif event_type in ("input_audio.resume", "session.input_audio.unmute"):
             self.resume_count += 1
         elif event_type == "session.close":
             self.session_close_received = True

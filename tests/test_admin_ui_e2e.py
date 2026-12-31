@@ -1327,11 +1327,19 @@ async def test_admin_gpt_live_voice_picker_end_to_end() -> None:
                     assert body["voice"] == ""
                     assert body["diagnostics"]["services"]["gpt_live"]["voice"] == ""
 
-                # Reject unsupported API-only voice and non-string payload.
+                # Accept API voices (e.g. cedar) and reject invalid whitespace/non-string payloads.
                 async with http.post(
                     f"{bridge.base_url}/api/admin/settings/voice",
                     headers=headers,
                     json={"voice": "cedar"},
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["voice"] == "cedar"
+                async with http.post(
+                    f"{bridge.base_url}/api/admin/settings/voice",
+                    headers=headers,
+                    json={"voice": "bad voice\n"},
                 ) as resp:
                     assert resp.status == 400
                 async with http.post(
@@ -1483,11 +1491,11 @@ async def test_admin_gpt_live_voice_preview_wav_caching_and_restore() -> None:
                     assert resp.headers["X-Voice-Preview-Cached"] == "0"
                 assert len(hermes_srv.config_updates) == 2
 
-                # Unsupported voice rejected with 400.
+                # Invalid voice rejected with 400.
                 async with http.post(
                     f"{bridge.base_url}/api/admin/settings/voice/preview",
                     headers=headers,
-                    json={"voice": "cedar"},
+                    json={"voice": "bad voice\n"},
                 ) as resp:
                     assert resp.status == 400
 
@@ -1517,4 +1525,44 @@ async def test_admin_gpt_live_voice_preview_wav_caching_and_restore() -> None:
                     assert resp.status == 503
                     raw = await resp.text()
                     assert hermes_secret not in raw
+
+
+async def test_admin_gpt_live_api_key_mode_surfaces_api_voice_catalog_and_cedar() -> None:
+    """When Hermes uses an OpenAI API key, Admin diagnostics and voice picker follow it."""
+    async with FakeHermesServer(token="tok") as hermes_srv:
+        hermes_srv.voice_live_status = {
+            "engines": {
+                "gpt-live": {
+                    "available": True,
+                    "auth": "api_key",
+                    "source": "OpenAI API key",
+                    "model": "gpt-live-1.2",
+                    "voice": "cedar",
+                }
+            }
+        }
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="tok",
+            hermes_profile="alfred",
+            admin_token="admin-tok",
+        )
+        async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
+            headers = {"Authorization": "Bearer admin-tok"}
+            async with aiohttp.ClientSession() as http:
+                async with http.get(
+                    f"{bridge.base_url}/api/admin/overview", headers=headers
+                ) as resp:
+                    assert resp.status == 200
+                    overview = await resp.json()
+                    gpt_diag = overview["diagnostics"]["services"]["gpt_live"]
+                    assert gpt_diag["ok"] is True
+                    assert gpt_diag["auth_mode"] == "api_key"
+                    assert gpt_diag["source"] == "OpenAI API key"
+                    assert gpt_diag["model"] == "gpt-live-1.2"
+                    assert gpt_diag["voice"] == "cedar"
+                    voice_ids = [v["id"] for v in overview["gpt_live_voices"]]
+                    assert "cedar" in voice_ids
+                    assert "marin" in voice_ids
+
 

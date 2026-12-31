@@ -166,7 +166,7 @@ hermes_voice_bridge:
     - script.execute:
         id: play_sound
         priority: true
-        sound_file: "error_cloud_expired_sound"
+        sound_file: "error_cloud_expired"
     - delay: 2s
     - lambda: |-
         id(voice_assistant_phase) = id(hermes_bridge).is_connected()

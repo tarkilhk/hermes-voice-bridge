@@ -1,6 +1,13 @@
-"""Wire codec for the ChatGPT subscription GPT-Live ``frameless_bidi`` DataChannel dialect.
+"""Wire codec for GPT-Live DataChannel dialects (``frameless_bidi`` and OpenAI ``live``).
 
-Reference: ``docs/research/upstream-verification.md`` (Hermes PR #169089).
+- ChatGPT subscription sessions speak ``frameless_bidi`` (``input_transcript.added``,
+  ``delegation.created``, ``session.context.append`` / ``delegation.context.append``).
+- OpenAI API key and Nous-credit sessions speak the OpenAI Live API ``live`` dialect
+  (``session.input_transcript.delta``, ``session.delegation.created``,
+  ``session.commentary.append`` / ``session.thinking.append``).
+
+Inbound event names do not overlap across dialects, so ``decode_wire_event`` handles both
+automatically; outbound encoders follow the protocol negotiated by Hermes.
 """
 
 from __future__ import annotations
@@ -13,7 +20,26 @@ from typing import Any, Literal
 from hermes_voice_bridge.errors import ProtocolViolationError
 
 FRAMELESS_APPEND_MAX_BYTES = 500
+LIVE_APPEND_MAX_CHARS = 4000
 ContextChannel = Literal["speakable", "commentary"]
+LiveWireProtocol = Literal["frameless_bidi", "live"]
+SUPPORTED_WIRE_PROTOCOLS: frozenset[str] = frozenset({"frameless_bidi", "live"})
+
+
+def parse_wire_protocol(value: Any) -> LiveWireProtocol:
+    """Resolve the GPT-Live DataChannel wire dialect from Hermes's session response.
+
+    Hermes returns ``"frameless_bidi"`` for ChatGPT subscription calls, and omits
+    ``protocol`` (or returns ``"live"``) for OpenAI API key / Nous-credit Live API calls.
+    Any other non-empty value raises ``ProtocolViolationError``.
+    """
+    if value is None or value == "" or value == "live":
+        return "live"
+    if value == "frameless_bidi":
+        return "frameless_bidi"
+    raise ProtocolViolationError(
+        f"Unsupported GPT-Live wire protocol {value!r}; expected 'frameless_bidi' or 'live'"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,13 +233,31 @@ def encode_context_append(
     return frames
 
 
+def _chunk_chars(text: str, max_chars: int = LIVE_APPEND_MAX_CHARS) -> list[str]:
+    if not text:
+        return []
+    return [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
+
+
 def encode_speakable_append(
     text: str,
     delegation_id: str | None = None,
     *,
+    protocol: LiveWireProtocol = "frameless_bidi",
     max_bytes: int = FRAMELESS_APPEND_MAX_BYTES,
 ) -> list[dict[str, Any]]:
     """Encode speakable text for the Voice to say aloud."""
+    if protocol == "live":
+        if delegation_id == "":
+            delegation_id = None
+        return [
+            {
+                "type": "session.commentary.append",
+                "delegation_id": delegation_id,
+                "content": piece,
+            }
+            for piece in _chunk_chars(text)
+        ]
     return encode_context_append(
         text,
         channel="speakable",
@@ -226,9 +270,21 @@ def encode_commentary_append(
     text: str,
     delegation_id: str | None = None,
     *,
+    protocol: LiveWireProtocol = "frameless_bidi",
     max_bytes: int = FRAMELESS_APPEND_MAX_BYTES,
 ) -> list[dict[str, Any]]:
     """Encode quiet thinking/status commentary for the Voice."""
+    if protocol == "live":
+        if delegation_id == "":
+            delegation_id = None
+        return [
+            {
+                "type": "session.thinking.append",
+                "delegation_id": delegation_id,
+                "content": piece,
+            }
+            for piece in _chunk_chars(text)
+        ]
     return encode_context_append(
         text,
         channel="commentary",
@@ -237,13 +293,17 @@ def encode_commentary_append(
     )
 
 
-def encode_input_audio_pause() -> dict[str, Any]:
+def encode_input_audio_pause(*, protocol: LiveWireProtocol = "frameless_bidi") -> dict[str, Any]:
     """Encode a mute/pause input audio control frame."""
+    if protocol == "live":
+        return {"type": "session.input_audio.mute"}
     return {"type": "input_audio.pause"}
 
 
-def encode_input_audio_resume() -> dict[str, Any]:
+def encode_input_audio_resume(*, protocol: LiveWireProtocol = "frameless_bidi") -> dict[str, Any]:
     """Encode an unmute/resume input audio control frame."""
+    if protocol == "live":
+        return {"type": "session.input_audio.unmute"}
     return {"type": "input_audio.resume"}
 
 
@@ -314,6 +374,18 @@ def decode_wire_event(raw: str | bytes | Mapping[str, Any]) -> VoiceWireEvent | 
             raw=payload,
         )
 
+    if event_type == "session.input_transcript.delta":
+        text = payload.get("delta")
+        if not isinstance(text, str):
+            return None
+        return InputTranscriptEvent(
+            text=text,
+            start_ms=_optional_int(payload.get("start_ms")),
+            end_ms=_optional_int(payload.get("end_ms")),
+            item_id=_optional_str(payload.get("item_id")),
+            raw=payload,
+        )
+
     if event_type == "output_transcript.added":
         item = payload.get("item")
         text = item.get("text") if isinstance(item, Mapping) else None
@@ -328,6 +400,18 @@ def decode_wire_event(raw: str | bytes | Mapping[str, Any]) -> VoiceWireEvent | 
             raw=payload,
         )
 
+    if event_type == "session.output_transcript.delta":
+        text = payload.get("delta")
+        if not isinstance(text, str):
+            return None
+        return OutputTranscriptEvent(
+            text=text,
+            start_ms=_optional_int(payload.get("start_ms")),
+            end_ms=_optional_int(payload.get("end_ms")),
+            item_id=_optional_str(payload.get("item_id")),
+            raw=payload,
+        )
+
     if event_type == "delegation.created":
         item = payload.get("item")
         if not isinstance(item, Mapping):
@@ -339,6 +423,24 @@ def decode_wire_event(raw: str | bytes | Mapping[str, Any]) -> VoiceWireEvent | 
             return None
         return DelegationCreatedEvent(
             delegation_id=item_id,
+            item_type=item_type,
+            target=target,
+            raw=payload,
+        )
+
+    if event_type == "session.delegation.created":
+        deleg = payload.get("delegation")
+        if not isinstance(deleg, Mapping):
+            return None
+        deleg_id = _optional_str(deleg.get("id"))
+        raw_type = deleg.get("type")
+        raw_target = deleg.get("target")
+        item_type = raw_type if isinstance(raw_type, str) else "delegation"
+        target = raw_target if isinstance(raw_target, str) else "client"
+        if item_type != "delegation" or target != "client" or deleg_id is None:
+            return None
+        return DelegationCreatedEvent(
+            delegation_id=deleg_id,
             item_type=item_type,
             target=target,
             raw=payload,

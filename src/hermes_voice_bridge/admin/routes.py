@@ -25,7 +25,7 @@ from hermes_voice_bridge.errors import (
     SubscriptionAuthError,
     VoiceConnectionError,
 )
-from hermes_voice_bridge.hermes.models import CHATGPT_LIVE_VOICES
+from hermes_voice_bridge.hermes.models import CHATGPT_LIVE_VOICES, voices_for_gpt_live_status
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +143,13 @@ def mount_admin_routes(
         auth_mgr.require_auth(request)
         run_diag = request.query.get("diagnostics", "1").lower() not in ("0", "false", "no")
         diag_payload = await diag_svc.run_all() if run_diag else None
+        gpt_svc = (diag_payload or {}).get("services", {}).get("gpt_live") or {}
+        voice_catalog = gpt_svc.get("voices") or [
+            dict(v)
+            for v in voices_for_gpt_live_status(
+                gpt_svc.get("source"), gpt_svc.get("auth_mode")
+            )
+        ]
         return web.json_response(
             {
                 "ok": True,
@@ -150,7 +157,7 @@ def mount_admin_routes(
                 "discovered_devices": registry.list_devices(paired=False),
                 "timeouts": coordinator.get_timeout_settings(),
                 "hermes": coordinator.get_hermes_settings(),
-                "gpt_live_voices": [dict(v) for v in CHATGPT_LIVE_VOICES],
+                "gpt_live_voices": voice_catalog,
                 "wake_words": registry.wake_word_library.list_models(),
                 "speaker_recognition": coordinator.speaker_matcher.get_public_snapshot(),
                 "diagnostics": diag_payload,
@@ -722,11 +729,17 @@ def mount_admin_routes(
     async def handle_get_gpt_live_voice(request: web.Request) -> web.Response:
         auth_mgr.require_auth(request)
         gpt_live_diag = await diag_svc.check_gpt_live()
+        voice_catalog = gpt_live_diag.get("voices") or [
+            dict(v)
+            for v in voices_for_gpt_live_status(
+                gpt_live_diag.get("source"), gpt_live_diag.get("auth_mode")
+            )
+        ]
         return web.json_response(
             {
                 "ok": True,
                 "voice": gpt_live_diag.get("voice") or "",
-                "voices": [dict(v) for v in CHATGPT_LIVE_VOICES],
+                "voices": voice_catalog,
                 "gpt_live": gpt_live_diag,
             }
         )
@@ -739,7 +752,7 @@ def mount_admin_routes(
             return _json_error(
                 400,
                 "invalid_voice",
-                "voice must be a string (one of the ChatGPT subscription voices, or blank for default).",
+                "voice must be a string (a GPT-Live voice name, or blank for default).",
             )
         try:
             saved_voice = await coordinator.update_gpt_live_voice(voice_val)
@@ -753,11 +766,13 @@ def mount_admin_routes(
 
         run_diag = request.query.get("diagnostics", "1").lower() not in ("0", "false", "no")
         diag_payload = await diag_svc.run_all() if run_diag else None
+        gpt_svc = (diag_payload or {}).get("services", {}).get("gpt_live") or {}
+        voice_catalog = gpt_svc.get("voices") or [dict(v) for v in CHATGPT_LIVE_VOICES]
         return web.json_response(
             {
                 "ok": True,
                 "voice": saved_voice,
-                "voices": [dict(v) for v in CHATGPT_LIVE_VOICES],
+                "voices": voice_catalog,
                 "diagnostics": diag_payload,
             }
         )
@@ -770,7 +785,7 @@ def mount_admin_routes(
             return _json_error(
                 400,
                 "invalid_voice",
-                "voice must be a string (one of the ChatGPT subscription voices, or blank for default).",
+                "voice must be a string (a GPT-Live voice name, or blank for default).",
             )
         refresh = bool(payload.get("refresh", False))
         try:
@@ -780,7 +795,7 @@ def mount_admin_routes(
         except ValueError as exc:
             return _json_error(400, "invalid_voice", str(exc))
         except SubscriptionAuthError as exc:
-            detail = diag_svc._sanitize(str(exc)) or "ChatGPT subscription voice is unavailable."
+            detail = diag_svc._sanitize(str(exc)) or "Hermes GPT-Live voice is unavailable."
             return _json_error(503, "subscription_unavailable", detail)
         except HermesRpcError as exc:
             detail = diag_svc._sanitize(str(exc)) or "Failed to configure Hermes for voice preview."

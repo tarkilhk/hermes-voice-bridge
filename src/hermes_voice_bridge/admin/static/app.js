@@ -1049,7 +1049,10 @@
     const gptSvc = report.services.gpt_live;
     if (gptSvc) {
       if (gptSvc.ok) {
-        renderGptLiveVoices(null, typeof gptSvc.voice === "string" ? gptSvc.voice : "");
+        renderGptLiveVoices(
+          Array.isArray(gptSvc.voices) ? gptSvc.voices : null,
+          typeof gptSvc.voice === "string" ? gptSvc.voice : ""
+        );
       } else if (els.hermesVoiceActive) {
         els.hermesVoiceActive.textContent = "Unavailable";
       }
@@ -1278,7 +1281,17 @@
   ];
 
   function gptLiveVoiceLabelFor(voiceId) {
-    const catalog = state.gptLiveVoices.length ? state.gptLiveVoices : FALLBACK_GPT_LIVE_VOICES;
+    let catalog = state.gptLiveVoices.length ? state.gptLiveVoices : FALLBACK_GPT_LIVE_VOICES;
+    if (
+      typeof state.activeGptLiveVoice === "string" &&
+      state.activeGptLiveVoice &&
+      !catalog.some((v) => v.id === state.activeGptLiveVoice)
+    ) {
+      catalog = [
+        ...catalog,
+        { id: state.activeGptLiveVoice, label: state.activeGptLiveVoice, description: "Configured in Hermes" },
+      ];
+    }
     const found = catalog.find((v) => v.id === voiceId);
     return found ? found.label : voiceId || "Default";
   }
@@ -1290,7 +1303,17 @@
     if (activeVoice !== undefined) {
       state.activeGptLiveVoice = activeVoice;
     }
-    const catalog = state.gptLiveVoices.length ? state.gptLiveVoices : FALLBACK_GPT_LIVE_VOICES;
+    let catalog = state.gptLiveVoices.length ? state.gptLiveVoices : FALLBACK_GPT_LIVE_VOICES;
+    if (
+      typeof state.activeGptLiveVoice === "string" &&
+      state.activeGptLiveVoice &&
+      !catalog.some((v) => v.id === state.activeGptLiveVoice)
+    ) {
+      catalog = [
+        ...catalog,
+        { id: state.activeGptLiveVoice, label: state.activeGptLiveVoice, description: "Configured in Hermes" },
+      ];
+    }
 
     if (els.hermesVoiceSelect) {
       const previousVal = els.hermesVoiceSelect.value;

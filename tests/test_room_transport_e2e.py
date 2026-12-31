@@ -320,9 +320,9 @@ async def test_e2e_spoken_request_delegation_and_streamed_pcm16_reply() -> None:
 
 
 async def test_subscription_error_fails_closed_emits_alert_and_discards_preconnect_audio() -> None:
-    """Non-subscription mode fails closed with zero GPT-Live SDP calls and emits local alert."""
+    """Unavailable GPT-Live engine fails with zero SDP calls and emits local alert."""
     async with FakeHermesServer(token="tok") as hermes_srv:
-        hermes_srv.voice_live_status["engines"]["gpt-live"]["auth"] = "auto"
+        hermes_srv.voice_live_status["engines"]["gpt-live"]["available"] = False
 
         cfg = BridgeConfig(hermes_base_url=hermes_srv.base_url, hermes_session_token="tok")
         async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
@@ -332,7 +332,7 @@ async def test_subscription_error_fails_closed_emits_alert_and_discards_preconne
 
                 alert = await client.wait_for_control("alert", timeout_s=5.0)
                 assert alert["code"] == "subscription_unavailable"
-                assert "subscription" in alert["message"].lower()
+                assert "unavailable" in alert["message"].lower()
 
                 ended = await client.wait_for_control("session_ended", timeout_s=5.0)
                 assert ended["reason"] == "subscription_unavailable"
@@ -342,6 +342,53 @@ async def test_subscription_error_fails_closed_emits_alert_and_discards_preconne
                 assert hermes_srv.session_requests == []
                 assert hermes_srv.peers == []
                 assert bridge.coordinator.active_preconnect_buffered_bytes == 0
+
+
+async def test_api_key_profile_room_wake_delegation_and_reply_roundtrip() -> None:
+    """Room speaker works seamlessly when Hermes profile uses OpenAI API key + live dialect."""
+    async with FakeHermesServer(
+        token="tok",
+        transcript_fragments=["Check the living room temperature"],
+    ) as hermes_srv:
+        hermes_srv.voice_live_status = {
+            "engines": {
+                "gpt-live": {
+                    "available": True,
+                    "auth": "api_key",
+                    "source": "OpenAI API key",
+                    "model": "gpt-live-1.2",
+                    "voice": "cedar",
+                }
+            }
+        }
+        hermes_srv.session_protocol = None  # OpenAI Live API dialect
+        hermes_srv.default_reply_template = "Living room is 22 degrees, sir."
+
+        cfg = BridgeConfig(
+            hermes_base_url=hermes_srv.base_url,
+            hermes_session_token="tok",
+            hermes_profile="alfred",
+        )
+        async with BridgeServer(cfg, host="127.0.0.1", port=0) as bridge:
+            async with SimulatedRoomClient(bridge.base_url, "living_room") as client:
+                await client.wake()
+                await client.wait_for_state("listening", timeout_s=5.0)
+                await client.send_audio(generate_pcm16_tone(350))
+
+                await client.wait_for_control(
+                    "transcript",
+                    predicate=lambda f: f.get("speaker") == "assistant"
+                    and "22 degrees" in f.get("text", ""),
+                    timeout_s=10.0,
+                )
+                downlink_pcm = await client.wait_for_audio_bytes(960 * 3, timeout_s=10.0)
+                assert len(downlink_pcm) >= 960 * 3
+                assert hermes_srv.submitted_prompts
+                assert "Check the living room temperature" in hermes_srv.submitted_prompts[0]["text"]
+
+                await client.hangup()
+                ended = await client.wait_for_control("session_ended", timeout_s=5.0)
+                assert ended["reason"] == "client_hangup"
 
 
 async def test_hangup_while_connecting_cancels_cleanly_and_clears_buffer() -> None:

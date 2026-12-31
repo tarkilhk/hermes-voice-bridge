@@ -339,9 +339,9 @@ async def run_docker_smoke_test(
                 "peer_session_close_received": peer.session_close_received,
             }
 
-            # (d) Fail-closed check: switch FakeHermes voice-live status to auth="auto" ->
+            # (d) Unavailable check: switch FakeHermes voice-live status to available=False ->
             #     waking office must emit an alert frame and make zero new SDP session calls.
-            fake_hermes.voice_live_status["engines"]["gpt-live"]["auth"] = "auto"
+            fake_hermes.voice_live_status["engines"]["gpt-live"]["available"] = False
             sessions_before = len(fake_hermes.session_requests)
 
             office = SimulatedRoomClient(bridge_url, "office", device_id="office-sim")
@@ -358,10 +358,10 @@ async def run_docker_smoke_test(
             )
             await office.wait_for_state("idle", start_index=office_idx, timeout_s=timeout_s)
             assert len(fake_hermes.session_requests) == sessions_before, (
-                "Fail-closed check violated: bridge attempted SDP session under auth='auto'"
+                "Unavailable check violated: bridge attempted SDP session when available=False"
             )
 
-            report["checks"]["fail_closed_auth_auto"] = {
+            report["checks"]["unavailable_emits_alert"] = {
                 "ok": True,
                 "alert_code": alert_frame.get("code"),
                 "alert_message": alert_frame.get("message"),

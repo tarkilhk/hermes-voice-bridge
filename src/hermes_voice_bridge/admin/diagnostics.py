@@ -15,6 +15,7 @@ from hermes_voice_bridge.errors import (
     sanitize_sensitive_text,
 )
 from hermes_voice_bridge.hermes.client import HermesClient
+from hermes_voice_bridge.hermes.models import voices_for_gpt_live_status
 from hermes_voice_bridge.voice.engine import VoiceEngine
 
 HermesProbe = Callable[[], Awaitable[bool]]
@@ -127,7 +128,7 @@ class AdminDiagnosticsService:
             }
 
     async def check_gpt_live(self) -> dict[str, Any]:
-        """Verify ChatGPT subscription GPT-Live voice readiness independently."""
+        """Verify Hermes-configured GPT-Live voice readiness independently."""
         started = time.monotonic()
         try:
             status = await self._voice_engine.check_preflight()
@@ -136,10 +137,14 @@ class AdminDiagnosticsService:
             if engine_status is None and status.engines:
                 engine_status = next(iter(status.engines.values()))
             source = self._sanitize(
-                engine_status.source if engine_status is not None and engine_status.source else "ChatGPT subscription"
+                engine_status.source
+                if engine_status is not None and engine_status.source
+                else "Hermes GPT-Live"
             )
             auth_mode = self._sanitize(
-                engine_status.auth if engine_status is not None and engine_status.auth else "subscription"
+                engine_status.auth
+                if engine_status is not None and engine_status.auth
+                else "auto"
             )
             model = (
                 self._sanitize(engine_status.model)
@@ -151,22 +156,25 @@ class AdminDiagnosticsService:
                 if engine_status is not None and engine_status.voice
                 else ""
             )
+            voices = [dict(v) for v in voices_for_gpt_live_status(source, auth_mode)]
+            model_suffix = f" ({model})" if model else ""
             voice_suffix = f" · Voice: {voice}" if voice else ""
             return {
                 "service": "gpt_live",
                 "name": "GPT-Live Voice",
                 "ok": True,
                 "status": "ok",
-                "summary": f"Ready via {source or 'ChatGPT subscription'}{voice_suffix}.",
+                "summary": f"Ready via {source or 'Hermes GPT-Live'}{model_suffix}{voice_suffix}.",
                 "auth_mode": auth_mode,
                 "source": source,
                 "model": model,
                 "voice": voice,
+                "voices": voices,
                 "latency_ms": latency_ms,
             }
         except SubscriptionAuthError as exc:
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-            detail = self._sanitize(str(exc)) or "ChatGPT subscription voice is unavailable."
+            detail = self._sanitize(str(exc)) or "Hermes GPT-Live voice is unavailable."
             return {
                 "service": "gpt_live",
                 "name": "GPT-Live Voice",

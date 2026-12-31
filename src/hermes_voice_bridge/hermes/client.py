@@ -19,7 +19,7 @@ from hermes_voice_bridge.hermes.models import (
     HermesServerRequest,
     VoiceLiveSessionResponse,
     VoiceLiveStatus,
-    normalize_chatgpt_live_voice,
+    normalize_gpt_live_voice,
 )
 
 EventCallback = Callable[[HermesEvent], Awaitable[None] | None]
@@ -130,6 +130,8 @@ class HermesClient:
         self,
         sdp: str,
         history: list[dict[str, Any]] | None = None,
+        *,
+        engine: str = "gpt-live",
     ) -> VoiceLiveSessionResponse:
         """Negotiate a GPT-Live WebRTC session via ``POST /api/audio/voice-live/session``.
 
@@ -137,7 +139,7 @@ class HermesClient:
         """
         session = self._ensure_http()
         url = f"{self._config.hermes_base_url}/api/audio/voice-live/session"
-        payload: dict[str, Any] = {"sdp": sdp}
+        payload: dict[str, Any] = {"engine": engine, "sdp": sdp}
         if history is not None:
             payload["history"] = history
         try:
@@ -153,9 +155,31 @@ class HermesClient:
             raise HermesRpcError(f"Failed to create voice-live session: {safe_detail}") from None
         return VoiceLiveSessionResponse.from_dict(data)
 
+    async def release_voice_live_session(
+        self,
+        release_id: str,
+        *,
+        engine: str = "gpt-live",
+    ) -> dict[str, Any]:
+        """Best-effort server-side release via ``POST /api/audio/voice-live/release``."""
+        session = self._ensure_http()
+        url = f"{self._config.hermes_base_url}/api/audio/voice-live/release"
+        payload: dict[str, Any] = {"engine": engine, "release_id": release_id}
+        try:
+            async with session.post(
+                url,
+                headers=self._rest_headers(),
+                params=self._profile_params(),
+                json=payload,
+            ) as resp:
+                return await self._parse_json_response(resp, endpoint="voice-live/release")
+        except aiohttp.ClientError as exc:
+            safe_detail = sanitize_sensitive_text(str(exc), self._config.hermes_session_token)
+            raise HermesRpcError(f"Failed to release voice-live session: {safe_detail}") from None
+
     async def update_gpt_live_voice(self, voice: str) -> dict[str, Any]:
         """Update ``voice.gpt_live.voice`` on the connected Hermes profile via ``PUT /api/config``."""
-        normalized = normalize_chatgpt_live_voice(voice)
+        normalized = normalize_gpt_live_voice(voice)
         session = self._ensure_http()
         url = f"{self._config.hermes_base_url}/api/config"
         payload: dict[str, Any] = {

@@ -33,10 +33,9 @@ from hermes_voice_bridge.errors import (
 )
 from hermes_voice_bridge.hermes.client import HermesClient
 from hermes_voice_bridge.hermes.models import (
-    CHATGPT_LIVE_VOICE_IDS,
     HermesEvent,
     HermesServerRequest,
-    normalize_chatgpt_live_voice,
+    normalize_gpt_live_voice,
 )
 from hermes_voice_bridge.voice.audio import (
     AUDIO_CHANNELS,
@@ -540,9 +539,9 @@ def _classify_alert(exc: BaseException) -> AlertCode:
 def _safe_alert_message(code: AlertCode) -> str:
     """Return a safe user-facing alert message without exposing internal URLs or tokens."""
     if code == "subscription_unavailable":
-        return "ChatGPT subscription voice service is unavailable or unauthorized."
+        return "Hermes GPT-Live voice service is unavailable or unauthorized."
     if code == "quota_exceeded":
-        return "ChatGPT subscription voice quota or rate limit was exceeded. Please try again later."
+        return "GPT-Live voice quota or rate limit was exceeded. Please try again later."
     return "The voice connection encountered an error. Please try waking again."
 
 
@@ -828,7 +827,7 @@ class VoiceCoordinator:
 
     async def update_gpt_live_voice(self, voice: str) -> str:
         """Update ``voice.gpt_live.voice`` on the connected Hermes profile."""
-        normalized = normalize_chatgpt_live_voice(voice)
+        normalized = normalize_gpt_live_voice(voice)
         await self._hermes.update_gpt_live_voice(normalized)
         await self._device_registry.notify_event(
             "gpt_live_voice_updated", {"voice": normalized}
@@ -844,14 +843,14 @@ class VoiceCoordinator:
         end_silence_s: float = 0.7,
         refresh: bool = False,
     ) -> tuple[bytes, bool]:
-        """Generate or return a cached in-memory WAV preview for a ChatGPT GPT-Live voice.
+        """Generate or return a cached in-memory WAV preview for a Hermes GPT-Live voice.
 
         Opens a short headless GPT-Live session with ``VOICE_PREVIEW_TEXT``. If the requested
         voice differs from the profile's currently saved voice, temporarily updates Hermes
         during the SDP handshake and restores the original voice immediately afterward.
         Returns ``(wav_bytes, from_cache)``. Zero audio is written to disk.
         """
-        normalized = normalize_chatgpt_live_voice(voice)
+        normalized = normalize_gpt_live_voice(voice)
         async with self._voice_preview_lock:
             cache_key = (
                 self._config.hermes_base_url,
@@ -866,11 +865,14 @@ class VoiceCoordinator:
             if engine_status is None and status.engines:
                 engine_status = next(iter(status.engines.values()))
             raw_current = (
-                (engine_status.voice or "").strip().lower()
+                (engine_status.voice or "").strip()
                 if engine_status is not None and engine_status.voice
                 else ""
             )
-            original_voice = raw_current if raw_current in CHATGPT_LIVE_VOICE_IDS else ""
+            try:
+                original_voice = normalize_gpt_live_voice(raw_current) if raw_current else ""
+            except ValueError:
+                original_voice = ""
             swapped_voice = normalized != original_voice
 
             if swapped_voice:
@@ -1848,6 +1850,9 @@ class VoiceCoordinator:
             return
 
         if isinstance(event, WireErrorEvent):
+            err_code_lower = (event.code or "").lower()
+            if err_code_lower == "context_injection_incomplete":
+                return
             code = _classify_alert(VoiceConnectionError(f"{event.code or ''}: {event.message}"))
             await self._send_json(
                 call.sink,
@@ -1857,7 +1862,6 @@ class VoiceCoordinator:
                     "message": _safe_alert_message(code),
                 },
             )
-            err_code_lower = (event.code or "").lower()
             is_terminal = code in ("quota_exceeded", "subscription_unavailable") or err_code_lower in (
                 "quota_exceeded",
                 "rate_limit_exceeded",

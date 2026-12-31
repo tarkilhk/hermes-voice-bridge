@@ -76,7 +76,7 @@ class FakeHermesServer:
 
         # Configurable server behavior / fault injection.
         self.voice_live_status: dict[str, Any] = default_subscription_status()
-        self.session_protocol: str = "frameless_bidi"
+        self.session_protocol: str | None = "frameless_bidi"
         self.session_extra_fields: dict[str, Any] = {}
         self.session_response_override: dict[str, Any] | None = None
         self.prompt_behavior: PromptBehavior | None = None
@@ -86,6 +86,7 @@ class FakeHermesServer:
         # Recorded traffic for assertions.
         self.status_requests: list[dict[str, Any]] = []
         self.session_requests: list[RecordedSessionRequest] = []
+        self.release_requests: list[dict[str, Any]] = []
         self.config_updates: list[dict[str, Any]] = []
         self.config_update_error: tuple[int, str] | None = None
         self.ws_capabilities: list[dict[str, Any]] = []
@@ -105,6 +106,7 @@ class FakeHermesServer:
         self._app = web.Application()
         self._app.router.add_get("/api/audio/voice-live/status", self._handle_status)
         self._app.router.add_post("/api/audio/voice-live/session", self._handle_session)
+        self._app.router.add_post("/api/audio/voice-live/release", self._handle_release)
         self._app.router.add_put("/api/config", self._handle_config_put)
         self._app.router.add_get("/api/ws", self._handle_ws)
 
@@ -207,9 +209,11 @@ class FakeHermesServer:
         if self.session_response_override is not None:
             return web.json_response(self.session_response_override)
 
+        peer_wire = "frameless_bidi" if self.session_protocol == "frameless_bidi" else "live"
         peer = LoopbackGptLivePeer(
             transcript_fragments=self.transcript_fragments,
             auto_trigger_delegation=self.auto_trigger_delegation,
+            wire_protocol=peer_wire,
         )
         self.peers.append(peer)
         sdp_answer = await peer.accept_offer(sdp_offer)
@@ -218,12 +222,25 @@ class FakeHermesServer:
             "ok": True,
             "session": {"id": peer.session_id},
             "transport": {"type": "webrtc", "sdp": sdp_answer},
-            "protocol": self.session_protocol,
             "engine": "gpt-live",
             "greeting": "Hello, I am Hermes.",
         }
+        if self.session_protocol is not None:
+            payload["protocol"] = self.session_protocol
         payload.update(self.session_extra_fields)
         return web.json_response(payload)
+
+    async def _handle_release(self, request: web.Request) -> web.Response:
+        if not self._check_rest_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await request.json()
+        self.release_requests.append(
+            {
+                "profile": request.query.get("profile"),
+                "body": dict(body) if isinstance(body, dict) else body,
+            }
+        )
+        return web.json_response({"ok": True, "outcome": "confirmed", "usage": None})
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
         if request.query.get("token") != self.token:

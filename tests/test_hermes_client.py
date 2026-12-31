@@ -365,14 +365,23 @@ async def test_update_gpt_live_voice_and_validation() -> None:
             status = await client.get_voice_live_status()
             assert status.engines["gpt-live"].voice == "arbor"
 
-            # Blank resets to ChatGPT default.
+            # Blank resets to Hermes profile default.
             await client.update_gpt_live_voice("")
             assert server.config_updates[-1]["body"]["config"]["voice"]["gpt_live"]["voice"] == ""
 
-            # API-only voice rejected locally before hitting Hermes.
-            with pytest.raises(ValueError, match="Unsupported ChatGPT subscription voice"):
-                await client.update_gpt_live_voice("cedar")
-            assert len(server.config_updates) == 2
+            # OpenAI Live API voices (like cedar) and custom voice IDs are accepted.
+            await client.update_gpt_live_voice("Cedar")
+            assert server.config_updates[-1]["body"]["config"]["voice"]["gpt_live"]["voice"] == "cedar"
+            await client.update_gpt_live_voice("voice_CustomID42")
+            assert (
+                server.config_updates[-1]["body"]["config"]["voice"]["gpt_live"]["voice"]
+                == "voice_CustomID42"
+            )
+
+            # Invalid whitespace/control-char voice names are rejected locally.
+            with pytest.raises(ValueError, match="Invalid GPT-Live voice"):
+                await client.update_gpt_live_voice("bad voice\n")
+            assert len(server.config_updates) == 4
 
             # Upstream error sanitizes token and preserves status code.
             server.config_update_error = (409, f"config locked for {secret_tok}")

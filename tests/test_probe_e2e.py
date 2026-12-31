@@ -72,8 +72,8 @@ async def test_probe_cli_subprocess_success_and_fail_closed() -> None:
         assert report["closed_cleanly"] is True
         assert report["output_audio_bytes"] > 0
 
-        # Switch FakeHermesServer to auth="auto" -> CLI MUST fail closed with exit code 1.
-        server.voice_live_status["engines"]["gpt-live"]["auth"] = "auto"
+        # Switch FakeHermesServer to available=False -> CLI MUST fail with exit code 1.
+        server.voice_live_status["engines"]["gpt-live"]["available"] = False
         proc_fail = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",

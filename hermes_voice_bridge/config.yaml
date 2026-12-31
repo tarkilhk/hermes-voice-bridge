@@ -1,9 +1,10 @@
 name: Hermes Voice Bridge
-version: "0.4.7"
+version: "0.4.8"
 slug: hermes_voice_bridge
 description: >-
   Headless full-duplex voice bridge connecting Home Assistant Voice PE room
-  speakers to your Hermes Agent via ChatGPT subscription GPT-Live.
+  speakers to your Hermes Agent using whatever GPT-Live credentials your Hermes
+  profile is configured with.
 url: https://github.com/tarkilhk/hermes-voice-bridge
 image: "ghcr.io/tarkilhk/hermes-voice-bridge"
 arch:

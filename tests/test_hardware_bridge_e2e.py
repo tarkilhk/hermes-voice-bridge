@@ -783,6 +783,16 @@ async def test_custom_alfred_voice_persona_live_edit_persistence_and_reset(
                     assert "Michael Caine" in reset["developer_persona"]
 
 
+def test_voice_pe_firmware_on_alert_uses_valid_upstream_sound_id() -> None:
+    """Voice PE on_alert must use upstream audio_file ID ``error_cloud_expired`` (not ``*_sound``)."""
+    base_yaml = (
+        Path(__file__).resolve().parent.parent / "firmware" / "voice-pe" / "voice-pe-base.yaml"
+    ).read_text(encoding="utf-8")
+    assert 'sound_file: "error_cloud_expired"' in base_yaml
+    assert "error_cloud_expired_sound" not in base_yaml
+
+
+
 
 
 

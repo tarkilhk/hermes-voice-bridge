@@ -6,12 +6,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # ChatGPT subscription GPT-Live (gpt-live-1.1-codex) voice catalog accepted by Hermes.
-# API-only voices like "cedar" or "marin" are stripped by Hermes on subscription calls.
 CHATGPT_LIVE_VOICES: tuple[dict[str, str], ...] = (
     {
         "id": "",
-        "label": "Default (ChatGPT automatic)",
-        "description": "Use ChatGPT's default voice",
+        "label": "Default (Hermes automatic)",
+        "description": "Use Hermes profile's default voice",
     },
     {
         "id": "arbor",
@@ -60,20 +59,68 @@ CHATGPT_LIVE_VOICES: tuple[dict[str, str], ...] = (
     },
 )
 
+# OpenAI Live API / Nous-credit GPT-Live (gpt-live-1.1 / gpt-live-1.2) voice catalog.
+API_LIVE_VOICES: tuple[dict[str, str], ...] = (
+    {
+        "id": "",
+        "label": "Default (Hermes automatic)",
+        "description": "Use Hermes profile's default voice",
+    },
+    {"id": "cedar", "label": "Cedar", "description": "Warm, grounded · API default"},
+    {"id": "marin", "label": "Marin", "description": "Clear, conversational"},
+    {"id": "quartz", "label": "Quartz", "description": "Crisp, balanced"},
+    {"id": "ripple", "label": "Ripple", "description": "Light, expressive"},
+    {"id": "vesper", "label": "Vesper", "description": "Calm, understated"},
+    {"id": "willow", "label": "Willow", "description": "Gentle, natural"},
+    {"id": "stone", "label": "Stone", "description": "Steady, resonant"},
+    {"id": "gleam", "label": "Gleam", "description": "Bright, upbeat"},
+    {"id": "meridian", "label": "Meridian", "description": "Measured, articulate"},
+    {"id": "bossa", "label": "Bossa", "description": "Relaxed, melodic"},
+    {"id": "tempo", "label": "Tempo", "description": "Brisk, energetic"},
+    {"id": "beacon", "label": "Beacon", "description": "Clear, direct"},
+    {"id": "delta", "label": "Delta", "description": "Smooth, neutral"},
+    {"id": "cinder", "label": "Cinder", "description": "Deep, mellow"},
+)
+
 CHATGPT_LIVE_VOICE_IDS: frozenset[str] = frozenset(
     entry["id"] for entry in CHATGPT_LIVE_VOICES if entry["id"]
 )
+API_LIVE_VOICE_IDS: frozenset[str] = frozenset(
+    entry["id"] for entry in API_LIVE_VOICES if entry["id"]
+)
 
 
-def normalize_chatgpt_live_voice(raw: str) -> str:
-    """Validate and normalize a ChatGPT subscription GPT-Live voice name (``""`` for default)."""
-    cleaned = raw.strip().lower()
-    if cleaned == "" or cleaned in CHATGPT_LIVE_VOICE_IDS:
-        return cleaned
-    allowed = ", ".join(sorted(CHATGPT_LIVE_VOICE_IDS))
-    raise ValueError(
-        f"Unsupported ChatGPT subscription voice {raw!r}. Choose one of: {allowed} (or blank for default)."
-    )
+def voices_for_gpt_live_status(
+    source: str | None = None,
+    auth_mode: str | None = None,
+) -> tuple[dict[str, str], ...]:
+    """Return the matching GPT-Live voice catalog for Hermes's active credential mode."""
+    src_l = (source or "").strip().lower()
+    auth_l = (auth_mode or "").strip().lower()
+    if "api" in src_l or "nous" in src_l or auth_l in ("api_key", "nous"):
+        return API_LIVE_VOICES
+    return CHATGPT_LIVE_VOICES
+
+
+def normalize_gpt_live_voice(raw: str) -> str:
+    """Validate and normalize any Hermes GPT-Live voice name (``""`` for default).
+
+    Accepts ChatGPT subscription voices, OpenAI Live API voices (e.g. ``cedar``, ``marin``),
+    and custom voice IDs (e.g. ``voice_...``) without blocking whatever Hermes supports.
+    """
+    cleaned = raw.strip()
+    if cleaned == "":
+        return ""
+    if len(cleaned) > 128 or any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
+        raise ValueError(
+            f"Invalid GPT-Live voice {raw!r}: must be a single token with no whitespace or control characters."
+        )
+    # Preserve case for opaque custom voice IDs (`voice_...`), lowercase built-in names.
+    return cleaned if cleaned.startswith("voice_") else cleaned.lower()
+
+
+# Backwards-compatible alias.
+normalize_chatgpt_live_voice = normalize_gpt_live_voice
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +133,7 @@ class VoiceLiveEngineStatus:
     credentials: Any = None
     model: str | None = None
     voice: str | None = None
+    reason: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -111,6 +159,7 @@ class VoiceLiveStatus:
                     credentials=entry.get("credentials"),
                     model=entry.get("model") if isinstance(entry.get("model"), str) else None,
                     voice=entry.get("voice") if isinstance(entry.get("voice"), str) else None,
+                    reason=entry.get("reason") if isinstance(entry.get("reason"), str) else None,
                     raw=dict(entry),
                 )
         return cls(engines=engines, raw=dict(data))
@@ -128,6 +177,7 @@ class VoiceLiveSessionResponse:
     greeting: str | None
     has_auth_fallback: bool
     auth_fallback: Any
+    release_id: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -144,6 +194,8 @@ class VoiceLiveSessionResponse:
             if isinstance(transport_obj, dict) and isinstance(transport_obj.get("sdp"), str)
             else None
         )
+        raw_release_id = data.get("release_id")
+        release_id = raw_release_id if isinstance(raw_release_id, str) and raw_release_id else None
         return cls(
             ok=data.get("ok") is True,
             session_id=session_id,
@@ -153,6 +205,7 @@ class VoiceLiveSessionResponse:
             greeting=data.get("greeting") if isinstance(data.get("greeting"), str) else None,
             has_auth_fallback="auth_fallback" in data,
             auth_fallback=data.get("auth_fallback"),
+            release_id=release_id,
             raw=dict(data),
         )
 
